@@ -1,0 +1,30 @@
+[
+{ type: install
+  message: <<EOM
+proton-cachyos is installed in %%TOOLDIR%% (Proton dist layout).
+
+Without Steam:
+  GAMEID=test proton-cachyos-run /path/to/program.exe
+  (prefix: ~/.local/share/proton-cachyos/prefixes/test/pfx)
+
+With Steam (games/linux-steam-utils), register it once as your user:
+  mkdir -p ~/.steam/steam/compatibilitytools.d
+  ln -sfn %%TOOLDIR%% ~/.steam/steam/compatibilitytools.d/proton-cachyos
+Restart Steam, then pick "Proton-CachyOS 11.0 (FreeBSD native)" in a
+game's Properties > Compatibility. Requires devel/libc6-shim (c6-shim-env).
+
+NVIDIA Pascal (GTX 10xx): use x11/nvidia-driver-580.
+
+FreeBSD defaults (each can be turned off per game in Launch Options):
+- With nvidia.ko loaded, games see only the NVIDIA Vulkan driver, so hybrid
+  laptops do not pick the Intel/AMD iGPU.     Off: PROTON_FREEBSD_ALL_GPUS=1
+- Per-game, never-evicted shader caches in steamapps/shadercache/<appid>
+  (or <prefix>/shadercache without Steam).    Off: PROTON_LOCAL_SHADER_CACHE=0
+- If graphics/fossilize is installed, each game's Vulkan pipelines are
+  recorded there, so a launcher (Hearth) can recompile them after a GPU
+  driver update.                              Off: PROTON_FREEBSD_NO_FOSSILIZE=1
+Not available on FreeBSD: fsync, wine-nvml/NVENC/CUDA bridges, Linux Vulkan
+layers (low-latency, vkBasalt, pyroveil), OpenVR.
+EOM
+}
+]

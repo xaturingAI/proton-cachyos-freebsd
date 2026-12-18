@@ -1,0 +1,38 @@
+#!/bin/sh
+# Run a Windows program with proton-cachyos, without Steam (umu mode).
+#
+#   proton-cachyos-run /path/to/game.exe [args...]
+#   proton-cachyos-run winecfg            (any program inside the prefix)
+#
+# Environment:
+#   GAMEID       prefix name / umu id (default: "default"). Use umu-<steam appid>
+#                so protonfixes applies that game's fixes. Prefix:
+#                ~/.local/share/proton-cachyos/prefixes/$GAMEID/pfx
+#   PROTON_LOG=1 log to $HOME/steam-<appid>.log
+TOOLDIR="%%TOOLDIR%%"
+
+if [ $# -lt 1 ]; then
+	sed -n '2,/^TOOLDIR/s/^# \{0,1\}//p' "$0" >&2
+	exit 64
+fi
+
+: "${GAMEID:=default}"
+data="${XDG_DATA_HOME:-$HOME/.local/share}/proton-cachyos"
+compat="$data/prefixes/$GAMEID"      # the Wine prefix is $compat/pfx
+mkdir -p "$compat" "$data/steam"
+unset WINEPREFIX
+
+export UMU_ID="$GAMEID"
+export STEAM_COMPAT_DATA_PATH="$compat"
+export STEAM_COMPAT_CLIENT_INSTALL_PATH="${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$data/steam}"
+export STEAM_COMPAT_INSTALL_PATH="${STEAM_COMPAT_INSTALL_PATH:-$(dirname "$(realpath "$1" 2>/dev/null || echo "$PWD/x")")}"
+export PROTON_VERB="${PROTON_VERB:-waitforexitandrun}"
+
+# umu mode wants an absolute unix path for executables outside the prefix
+if [ -e "$1" ]; then
+	exe="$(realpath "$1")"
+	shift
+	set -- "$exe" "$@"
+fi
+
+exec "$TOOLDIR/proton" "$PROTON_VERB" "$@"

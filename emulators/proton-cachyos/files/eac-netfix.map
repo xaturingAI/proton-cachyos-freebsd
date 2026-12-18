@@ -1,0 +1,7 @@
+/* eac-netfix.c exports: only under glibc's version, see the .c file. */
+GLIBC_2.2.5 {
+    global: setsockopt; getsockopt; sysconf; __sysconf; ptrace;
+            raise; kill; waitpid; wait4; wait;
+            eac_netfix_ptrace_raw;
+    local: *;
+};

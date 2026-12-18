@@ -1,0 +1,18 @@
+# This folder also holds Hearth (launcher/, its own repo) and notes that are
+# not part of the port. Only what is listed below belongs to this repo.
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/PLAN.md
+!/emulators/
+!/kmod/
+!/graphics/
+!/tools/
+
+# Build output
+*.o
+*.ko
+.depend*
+*.kld
+kmod/*/tests/*_test

@@ -1,0 +1,59 @@
+#!/bin/sh
+# FreeBSD side of the Steam compat tool: mirrors the environment that
+# linux-steam-utils' "FreeBSD Wine" tool sets up for emulators/wine-proton,
+# then runs the (FreeBSD-patched) CachyOS proton script.
+TOOLDIR="%%TOOLDIR%%"
+LSU=/usr/local/steam-utils
+
+steam_root="$HOME/.steam/steam"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/proton-cachyos"
+mkdir -p "$cache"
+
+# Steam client bridge: lsteamclient.so is a Linux .so loaded via libc6-shim.
+sc32="$steam_root/linux32/steamclient.so"
+if [ -f "$sc32" ] && [ -x "$LSU/tools/LSU_FreeBSD_Wine/patch-dt_init.rb" ]; then
+	if [ ! -f "$cache/steamclient.so.patched" ] || [ "$sc32" -nt "$cache/steamclient.so.patched" ]; then
+		"$LSU/tools/LSU_FreeBSD_Wine/patch-dt_init.rb" "$sc32" "$cache/steamclient.so.patched" || true
+	fi
+	export LSU_STEAMCLIENT_PATH="$sc32"
+	export LSU_STEAMCLIENT_ALT_PATH="$cache/steamclient.so.patched"
+fi
+if [ -f "$LSU/lib32/dt_init-fix.so" ]; then
+	export LD_32_PRELOAD="$LSU/lib32/dt_init-fix.so${LD_32_PRELOAD:+:$LD_32_PRELOAD}"
+fi
+
+# Linux Steam overlay Vulkan layer crashes in a FreeBSD process.
+export DISABLE_VK_LAYER_VALVE_steam_overlay_1=1
+# No OpenVR on FreeBSD.
+export WINEDLLOVERRIDES="vrclient,vrclient_x64=${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+
+# Anti-cheat runtimes. Steam sets PROTON_EAC_RUNTIME / PROTON_BATTLEYE_RUNTIME
+# for Proton tools; if it did not, look for the installed runtime tools
+# ("Proton EasyAntiCheat Runtime", appid 1826330; "Proton BattlEye Runtime")
+# in every Steam library. Wine's ntdll adds <runtime>/v2/lib64 (EAC) and
+# <runtime>/v1/lib64/wine (BattlEye) to its dll path; the bridge's unix side
+# is a Linux .so, loaded through libc6-shim like lsteamclient.so.
+find_runtime() {
+	_libs="${STEAM_COMPAT_LIBRARY_PATHS:-}"
+	[ -f "$steam_root/steamapps/libraryfolders.vdf" ] && _libs="$_libs:$(sed -n 's/^[[:space:]]*"path"[[:space:]]*"\(.*\)"/\1/p' \
+		"$steam_root/steamapps/libraryfolders.vdf" | tr '\n' ':')"
+	_IFS=$IFS; IFS=:
+	for _l in $_libs; do
+		[ -n "$_l" ] || continue
+		for _d in "${_l%/}/steamapps/common/"$1 "${_l%/}/common/"$1; do
+			[ -d "$_d" ] && { IFS=$_IFS; echo "$_d"; return 0; }
+		done
+	done
+	IFS=$_IFS
+	return 1
+}
+[ -n "${PROTON_EAC_RUNTIME:-}" ] || { r=$(find_runtime '*EasyAntiCheat Runtime*') && export PROTON_EAC_RUNTIME="$r"; }
+[ -n "${PROTON_BATTLEYE_RUNTIME:-}" ] || { r=$(find_runtime '*BattlEye Runtime*') && export PROTON_BATTLEYE_RUNTIME="$r"; }
+
+# Steam discards a compat tool's stderr; keep the last launch's output.
+exec 2>"$cache/last-launch.log"
+echo "proton-cachyos (FreeBSD): $(date) SteamAppId=${SteamAppId:-?}" >&2
+echo "STEAM_COMPAT_DATA_PATH=${STEAM_COMPAT_DATA_PATH:-unset}" >&2
+echo "PROTON_EAC_RUNTIME=${PROTON_EAC_RUNTIME:-unset} PROTON_BATTLEYE_RUNTIME=${PROTON_BATTLEYE_RUNTIME:-unset}" >&2
+echo "$TOOLDIR/proton $*" >&2
+exec "${LSU_SHIM_WRAPPER:-c6-shim-env}" "$TOOLDIR/proton" "$@"

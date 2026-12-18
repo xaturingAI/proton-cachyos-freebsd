@@ -1,0 +1,9 @@
+Fossilize serializes the Vulkan objects an application creates (shader
+modules, pipeline layouts, pipelines) into .foz databases, and replays them
+later so the GPU driver compiles every pipeline ahead of time. Steam uses it
+for shader pre-caching on Linux.
+
+This port installs:
+- fossilize-replay (robust multi-process replayer) and the other CLI tools
+- VK_LAYER_fossilize, an implicit Vulkan layer that records when FOSSILIZE=1
+  (FOSSILIZE_DUMP_PATH sets the output prefix)

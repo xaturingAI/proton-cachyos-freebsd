@@ -1,0 +1,9 @@
+proton-cachyos is CachyOS's fork of Valve's Proton. This port builds its
+Wine (CachyOS/wine-cachyos) natively for FreeBSD in new-WoW64 mode, so
+32-bit games run without a lib32 Wine, and adds the Windows-side parts
+(DXVK, vkd3d-proton, dxvk-nvapi, steam.exe/umu.exe, default prefix, fonts)
+from the matching upstream release.
+
+It installs as a Proton-style tree usable as a Steam compatibility tool
+under games/linux-steam-utils, plus proton-cachyos-run to start Windows
+programs without Steam.

@@ -1,0 +1,14 @@
+bin/fossilize-bench
+bin/fossilize-convert-db
+bin/fossilize-disasm
+bin/fossilize-feature-sifter
+bin/fossilize-list
+bin/fossilize-merge-db
+bin/fossilize-opt
+bin/fossilize-prune
+bin/fossilize-rehash
+bin/fossilize-replay
+bin/fossilize-synth
+bin/fossilize-validate-cache-roundtrip
+lib/libVkLayer_fossilize.so
+share/vulkan/implicit_layer.d/VkLayer_fossilize.json

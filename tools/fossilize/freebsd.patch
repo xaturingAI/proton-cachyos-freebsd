@@ -1,0 +1,325 @@
+diff --git a/cli/CMakeLists.txt b/cli/CMakeLists.txt
+index d106024..3c00a37 100644
+--- a/cli/CMakeLists.txt
++++ b/cli/CMakeLists.txt
+@@ -9,7 +9,13 @@ set(SPIRV-Headers_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/SPIRV-Headers" CACHE S
+ set(SHADERC_SKIP_TESTS ON)
+ set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
+ set(CMAKE_CXX_STANDARD 17)
+-add_subdirectory(SPIRV-Tools EXCLUDE_FROM_ALL)
++if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/SPIRV-Tools/CMakeLists.txt")
++	add_subdirectory(SPIRV-Tools EXCLUDE_FROM_ALL)
++else()
++	# No submodule checkout: use the system SPIRV-Tools package
++	# (FreeBSD graphics/spirv-tools exports the same target names).
++	find_package(SPIRV-Tools-opt REQUIRED)
++endif()
+ set(CMAKE_CXX_STANDARD 14)
+ add_subdirectory(SPIRV-Cross EXCLUDE_FROM_ALL)
+ 
+@@ -47,6 +53,15 @@ if (APPLE OR ANDROID)
+ 	target_compile_definitions(fossilize-replay PRIVATE NO_ROBUST_REPLAYER=1)
+ endif()
+ 
++# FreeBSD: the robust (multi-process) replayer uses epoll and signalfd,
++# which libepoll-shim provides (devel/libepoll-shim).
++if (CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
++	find_package(PkgConfig REQUIRED)
++	pkg_check_modules(EPOLL_SHIM REQUIRED IMPORTED_TARGET epoll-shim)
++	target_link_libraries(fossilize-replay PRIVATE PkgConfig::EPOLL_SHIM)
++	target_sources(fossilize-replay PRIVATE fossilize_replay_freebsd.cpp)
++endif()
++
+ option(FOSSILIZE_REPLAYER_SPIRV_VAL "Enable support for SPIR-V validation in replayer." ON)
+ if (FOSSILIZE_REPLAYER_SPIRV_VAL)
+ 	target_compile_definitions(fossilize-replay PRIVATE FOSSILIZE_REPLAYER_SPIRV_VAL)
+diff --git a/cli/fossilize_replay.cpp b/cli/fossilize_replay.cpp
+index 07c3ffd..7803c15 100644
+--- a/cli/fossilize_replay.cpp
++++ b/cli/fossilize_replay.cpp
+@@ -4556,7 +4556,7 @@ static int run_normal_process(ThreadedReplayer &replayer, const vector<const cha
+ // The implementations are drastically different.
+ // To simplify build system, just include implementation inline here.
+ #ifndef NO_ROBUST_REPLAYER
+-#ifdef __linux__
++#if defined(__linux__) || defined(__FreeBSD__)
+ #include "fossilize_replay_linux.hpp"
+ #elif defined(_WIN32)
+ #include "fossilize_replay_windows.hpp"
+diff --git a/cli/fossilize_replay_linux.hpp b/cli/fossilize_replay_linux.hpp
+index 9c2fedb..f6e807d 100644
+--- a/cli/fossilize_replay_linux.hpp
++++ b/cli/fossilize_replay_linux.hpp
+@@ -32,13 +32,24 @@
+ #include <sys/timerfd.h>
+ #include <sys/stat.h>
+ #include <sys/mman.h>
++#if defined(__FreeBSD__)
++// FreeBSD: procctl(2) instead of prctl(2); epoll/signalfd come from
++// libepoll-shim (timerfd is native since FreeBSD 14).
++#include <sys/procctl.h>
++#else
+ #include <sys/prctl.h>
++#endif
+ #include <fcntl.h>
+ #include <limits.h>
+ #include <errno.h>
+ #include "fossilize_external_replayer.hpp"
+ #include "path.hpp"
++#if defined(__FreeBSD__)
++#include "platform/futex_wrapper_freebsd.hpp"
++namespace Fossilize { bool freebsd_process_resident_bytes(pid_t pid, int64_t *bytes); }
++#else
+ #include "platform/futex_wrapper_linux.hpp"
++#endif
+ #include <inttypes.h>
+ 
+ static bool write_all(int fd, const char *str)
+@@ -427,6 +438,19 @@ static void send_faulty_modules_and_close(int fd)
+ 
+ static bool poll_process_memory_usage(pid_t pid, ExternalReplayer::ProcessStats &stats)
+ {
++#if defined(__FreeBSD__)
++	// No /proc/<pid>/statm: ask the kernel (fossilize_replay_freebsd.cpp).
++	// FreeBSD does not report a shared count there, so shared stays 0.
++	int64_t resident_bytes = 0;
++	if (!freebsd_process_resident_bytes(pid, &resident_bytes))
++		return false;
++	int64_t resident = resident_bytes / (1024 * 1024);
++	if (resident > UINT32_MAX)
++		resident = UINT32_MAX;
++	stats.resident_mib = resident;
++	stats.shared_mib = 0;
++	return true;
++#else
+ 	long long values[3];
+ 	char path[1024];
+ 	snprintf(path, sizeof(path), "/proc/%d/statm", pid);
+@@ -452,6 +476,7 @@ static bool poll_process_memory_usage(pid_t pid, ExternalReplayer::ProcessStats
+ 	stats.resident_mib = resident;
+ 	stats.shared_mib = shared;
+ 	return true;
++#endif
+ }
+ 
+ static void poll_self_child_memory_usage(const std::vector<ProcessProgress> &processes)
+@@ -563,7 +588,12 @@ bool ProcessProgress::start_child_process(vector<ProcessProgress> &siblings)
+ 
+ 		// We're the child process.
+ 		// Kill the child immediately if the parent (fossilize_replay / steam) dies.
++#if defined(__FreeBSD__)
++		int pdeath_sig = SIGKILL;
++		if (procctl(P_PID, 0, PROC_PDEATHSIG_CTL, &pdeath_sig) != 0)
++#else
+ 		if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0)
++#endif
+ 		{
+ 			LOGE("Failed to set PR_SET_PDEATHSIG, aborting child startup.\n");
+ 			_exit(EXIT_FAILURE);
+diff --git a/fossilize_db.cpp b/fossilize_db.cpp
+index 6aa3e5c..df04e49 100644
+--- a/fossilize_db.cpp
++++ b/fossilize_db.cpp
+@@ -1141,7 +1141,7 @@ struct StreamArchive : DatabaseInterface
+ 		{
+ 			// Do nothing here. TODO: Set fadvise to RANDOM here.
+ 			imported_metadata = impl->imported_metadata[0];
+-#ifdef __linux__
++#if defined(__linux__) || defined(__FreeBSD__)
+ 			// We're going to be doing scattered reads, which hopefully have been cached earlier.
+ 			// However, if the archive has been paged out, RANDOM is the correct approach,
+ 			// since prefetching data is only detrimental.
+@@ -1159,7 +1159,7 @@ struct StreamArchive : DatabaseInterface
+ 			}
+ #endif
+ 
+-#ifdef __linux__
++#if defined(__linux__) || defined(__FreeBSD__)
+ 			// We're going to scan through the archive sequentially to discover metadata, so some prefetching is welcome.
+ 			if (posix_fadvise(fileno(file), 0, 0, POSIX_FADV_SEQUENTIAL) != 0)
+ 				LOGW_LEVEL("Failed to advise of file usage. This is not fatal, but might compromise disk performance.\n");
+diff --git a/fossilize_external_replayer.cpp b/fossilize_external_replayer.cpp
+index d49e876..995be55 100644
+--- a/fossilize_external_replayer.cpp
++++ b/fossilize_external_replayer.cpp
+@@ -25,7 +25,7 @@
+ 
+ #if defined(_WIN32)
+ #include "fossilize_external_replayer_windows.hpp"
+-#elif (defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__)
++#elif (defined(__linux__) && !defined(__ANDROID__)) || defined(__APPLE__) || defined(__FreeBSD__)
+ #include "fossilize_external_replayer_linux.hpp"
+ #else
+ #error "Unsupported platform."
+diff --git a/fossilize_external_replayer_linux.hpp b/fossilize_external_replayer_linux.hpp
+index 828ae86..21ad93e 100644
+--- a/fossilize_external_replayer_linux.hpp
++++ b/fossilize_external_replayer_linux.hpp
+@@ -26,7 +26,11 @@
+ #include <sys/stat.h>
+ #include <sys/socket.h>
+ #include <sys/wait.h>
++#if defined(__FreeBSD__)
++#include <sys/procctl.h>
++#else
+ #include <sys/prctl.h>
++#endif
+ #include <fcntl.h>
+ #include <unistd.h>
+ #include <sched.h>
+@@ -969,7 +973,12 @@ bool ExternalReplayer::Impl::start(const ExternalReplayer::Options &options)
+ 	else if (new_pid == 0)
+ 	{
+ 		// Kill replayer process immediately if parent application dies.
++#if defined(__FreeBSD__)
++		int pdeath_sig = SIGKILL;
++		if (procctl(P_PID, 0, PROC_PDEATHSIG_CTL, &pdeath_sig) != 0)
++#else
+ 		if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0)
++#endif
+ 		{
+ 			LOGE("Failed to set PR_SET_PDEATHSIG, aborting child startup.\n");
+ 			_exit(1);
+diff --git a/miniz/miniz.c b/miniz/miniz.c
+index 0e11060..3ba7405 100755
+--- a/miniz/miniz.c
++++ b/miniz/miniz.c
+@@ -2996,7 +2996,7 @@ static FILE *mz_freopen(const char *pPath, const char *pMode, FILE *pStream)
+ #define MZ_FFLUSH fflush
+ #define MZ_FREOPEN(f, m, s) freopen(f, m, s)
+ #define MZ_DELETE_FILE remove
+-#elif defined(__GNUC__) && _LARGEFILE64_SOURCE
++#elif defined(__GNUC__) && _LARGEFILE64_SOURCE && !defined(__FreeBSD__) /* FreeBSD: off_t is 64-bit, no stat64/fopen64 */
+ #ifndef MINIZ_NO_TIME
+ #include <utime.h>
+ #endif
+diff --git a/path.cpp b/path.cpp
+index 7c39f13..48ab7d2 100644
+--- a/path.cpp
++++ b/path.cpp
+@@ -36,6 +36,11 @@
+ #ifdef __linux__
+ #include <linux/limits.h>
+ #endif
++#ifdef __FreeBSD__
++#include <sys/types.h>
++#include <sys/sysctl.h>
++#include <limits.h>
++#endif
+ #endif
+ 
+ using namespace std;
+@@ -301,6 +306,14 @@ string get_executable_path()
+ 	DWORD ret = GetModuleFileNameA(GetModuleHandle(nullptr), target, sizeof(target));
+ 	target[ret] = '\0';
+ 	return canonicalize_path(string(target));
++#elif defined(__FreeBSD__)
++	// No /proc by default on FreeBSD: ask the kernel for our own path.
++	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
++	char target[PATH_MAX];
++	size_t len = sizeof(target);
++	if (sysctl(mib, 4, target, &len, nullptr, 0) != 0)
++		return "";
++	return string(target);
+ #else
+ 	static const char *exts[] = { "exe", "file", "a.out" };
+ 	char link_path[PATH_MAX];
+@@ -422,7 +435,7 @@ bool get_mtime_us(const std::string &path, uint64_t &mtime_us)
+ 	struct stat s = {};
+ 	if (::stat(path.c_str(), &s) != 0)
+ 		return false;
+-#if defined(__linux__)
++#if defined(__linux__) || defined(__FreeBSD__)
+ 	mtime_us = s.st_mtim.tv_sec * 1000000ll + s.st_mtim.tv_nsec / 1000;
+ #else
+ 	// Fallback.
+diff --git a/cli/fossilize_replay_freebsd.cpp b/cli/fossilize_replay_freebsd.cpp
+new file mode 100644
+index 0000000..9d946f2
+--- /dev/null
++++ b/cli/fossilize_replay_freebsd.cpp
+@@ -0,0 +1,27 @@
++/* FreeBSD helper for the robust replayer (fossilize_replay_linux.hpp).
++ *
++ * Kept in its own file because <sys/user.h> (struct kinfo_proc) declares
++ * "struct thread", which clashes with std::thread in fossilize_replay.cpp.
++ */
++#include <sys/types.h>
++#include <sys/sysctl.h>
++#include <sys/user.h>
++#include <unistd.h>
++#include <stdint.h>
++
++namespace Fossilize
++{
++// Resident set size of process `pid` in bytes, from the kernel's kinfo_proc
++// (FreeBSD has no /proc/<pid>/statm). Returns false if the process is gone.
++bool freebsd_process_resident_bytes(pid_t pid, int64_t *bytes)
++{
++	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, int(pid) };
++	struct kinfo_proc kp = {};
++	size_t len = sizeof(kp);
++	if (sysctl(mib, 4, &kp, &len, nullptr, 0) != 0 || len != sizeof(kp))
++		return false;
++	// ki_rssize counts pages.
++	*bytes = int64_t(kp.ki_rssize) * getpagesize();
++	return true;
++}
++}
+diff --git a/platform/futex_wrapper_freebsd.hpp b/platform/futex_wrapper_freebsd.hpp
+new file mode 100644
+index 0000000..6ab4321
+--- /dev/null
++++ b/platform/futex_wrapper_freebsd.hpp
+@@ -0,0 +1,51 @@
++/* FreeBSD version of futex_wrapper_linux.hpp.
++ *
++ * Same lock algorithm (Drepper, "Futexes are Tricky": 0 = free, 1 = locked,
++ * 2 = locked with waiters); only the sleep/wake calls differ. FreeBSD's
++ * futex equivalent is _umtx_op(2):
++ *   UMTX_OP_WAIT_UINT  sleep while *lock == val      (Linux FUTEX_WAIT)
++ *   UMTX_OP_WAKE       wake up to N sleepers on lock (Linux FUTEX_WAKE)
++ * The non-_PRIVATE variants are used on purpose: the lock sits in shared
++ * memory between the replay master process and its child processes, and only
++ * the shared variants key the wait queue on the physical page instead of the
++ * address in one process.
++ */
++#pragma once
++
++#include <sys/types.h>
++#include <sys/umtx.h>
++
++namespace Fossilize
++{
++static inline int cmpxchg(int *value, int expected_value, int new_value)
++{
++	int ret = __sync_val_compare_and_swap(value, expected_value, new_value);
++	return ret;
++}
++
++static inline void futex_wrapper_lock(int *lock)
++{
++	int c = cmpxchg(lock, 0, 1);
++	if (c != 0)
++	{
++		// Contention.
++		do
++		{
++			// Need to lock. Force *lock to be 2, then sleep while it stays 2.
++			if (c == 2 || cmpxchg(lock, 1, 2) != 0)
++				_umtx_op(lock, UMTX_OP_WAIT_UINT, 2, nullptr, nullptr);
++		} while ((c = cmpxchg(lock, 0, 2)) != 0);
++	}
++}
++
++static inline void futex_wrapper_unlock(int *lock)
++{
++	int c = __sync_sub_and_fetch(lock, 1);
++	if (c == 1)
++	{
++		// There were waiters: release fully and wake one of them.
++		__sync_fetch_and_and(lock, 0);
++		_umtx_op(lock, UMTX_OP_WAKE, 1, nullptr, nullptr);
++	}
++}
++}

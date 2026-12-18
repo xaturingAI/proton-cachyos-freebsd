@@ -1,0 +1,5 @@
+TIMESTAMP = 1796506852
+SHA256 (proton-cachyos-11.0-20261015-slr-x86_64.tar.xz) = 35e16eab636724e3ed7aa8e2dbc33eb8e102e0c63bbc28b5a39af544c75d5bd3
+SIZE (proton-cachyos-11.0-20261015-slr-x86_64.tar.xz) = 347335620
+SHA256 (CachyOS-wine-cachyos-cachyos-11.0-20261015-proton_GH0.tar.gz) = 82a6f56bf19815d7b22fc28b389da0a5ecd3c840ea4f9c0ae725a2adb5ed84f8
+SIZE (CachyOS-wine-cachyos-cachyos-11.0-20261015-proton_GH0.tar.gz) = 56941485

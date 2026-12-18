@@ -1,0 +1,6 @@
+"manifest"
+{
+  "version" "2"
+  "commandline" "/run.sh %verb%"
+  "compatmanager_layer_name" "proton"
+}

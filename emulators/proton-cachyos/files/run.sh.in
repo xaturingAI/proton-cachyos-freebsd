@@ -1,0 +1,6 @@
+#!/bin/sh
+# Steam entry point. Steam runs under the Linuxulator (games/linux-steam-utils),
+# so this script starts in a Linux environment; hop back to FreeBSD first.
+# No "require_tool_appid" in toolmanifest.vdf: pressure-vessel cannot run here.
+__dir__="$(dirname "$(realpath "$0")")"
+exec lsu-linux-to-freebsd-env "$__dir__/freebsd-run.sh" "$@"

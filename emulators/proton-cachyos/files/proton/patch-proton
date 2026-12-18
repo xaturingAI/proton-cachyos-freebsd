@@ -1,0 +1,137 @@
+--- proton.orig
++++ proton
+@@ -50,6 +50,69 @@
+ 
+ PFX="Proton: "
+ ld_path_var = "LD_LIBRARY_PATH"
++if sys.platform.startswith("freebsd"):
++    # FreeBSD: files/lib/*-linux-gnu hold Linux ELF libs; keep them away from rtld(1)
++    ld_path_var = "PROTON_LINUX_LD_LIBRARY_PATH"
++    # On Linux, Steam's reaper (PR_SET_CHILD_SUBREAPER) adopts Wine's double-forked
++    # processes; here they fall to init (EAC saw getppid() == 1).  Be the reaper:
++    # procctl(P_PID=0, self, PROC_REAP_ACQUIRE=2, NULL).
++    try:
++        import ctypes
++        ctypes.CDLL(None).procctl(0, os.getpid(), 2, None)
++    except Exception:
++        pass
++
++    # Hybrid laptops (Intel/AMD iGPU + NVIDIA): the Vulkan loader lists every
++    # GPU and vkd3d-proton/DXVK may pick the iGPU (Silent Hill f hung in Mesa
++    # anv's vkBeginCommandBuffer, no window).  When nvidia.ko is loaded, show
++    # games only the NVIDIA Vulkan driver.  Opt out: PROTON_FREEBSD_ALL_GPUS=1;
++    # an explicit VK_DRIVER_FILES/VK_ICD_FILENAMES is left alone.
++    _nv_icd = "/usr/local/share/vulkan/icd.d/nvidia_icd.json"
++    if os.environ.get("PROTON_FREEBSD_ALL_GPUS", "0") in ("", "0") \
++            and "VK_DRIVER_FILES" not in os.environ \
++            and "VK_ICD_FILENAMES" not in os.environ \
++            and os.path.exists(_nv_icd):
++        try:
++            if subprocess.run(["kldstat", "-q", "-n", "nvidia"]).returncode == 0:
++                os.environ["VK_DRIVER_FILES"] = _nv_icd
++        except OSError:
++            pass
++
++    # Shader caches.  Linux Steam points the GPU drivers' disk caches at
++    # steamapps/shadercache/<appid> and pre-compiles there; under the
++    # Linuxulator it reports STEAM_ENABLE_SHADER_CACHE_MANAGEMENT=0 and sets
++    # none of it, and its precompiled NVIDIA cache is keyed to the Linux driver
++    # build, which the FreeBSD driver rejects.  So turn on CachyOS's own
++    # per-game cache ("localshadercache", protonfixes.setup_local_shader_cache)
++    # by default: a per-game, 10 GiB, never-evicted cache that survives between
++    # launches.  Outside Steam (umu, Hearth) keep it in the compatdata dir.
++    # Opt out: PROTON_LOCAL_SHADER_CACHE=0.
++    os.environ.setdefault("PROTON_LOCAL_SHADER_CACHE", "1")
++    if "STEAM_COMPAT_SHADER_PATH" not in os.environ and "STEAM_COMPAT_DATA_PATH" in os.environ:
++        os.environ["STEAM_COMPAT_SHADER_PATH"] = os.path.join(os.environ["STEAM_COMPAT_DATA_PATH"], "shadercache")
++
++    # Record the game's Vulkan pipelines with the native Fossilize layer
++    # (graphics/fossilize, implicit layer enabled by FOSSILIZE=1) into
++    # <shadercache>/fozpipelinesv6/freebsd_pipeline_cache.*.foz, the same place
++    # Linux Steam keeps its recordings.  A launcher (Hearth) replays them with
++    # fossilize-replay after a GPU driver update, so the driver cache is warm
++    # before the game starts.  Earlier recordings are passed read-only so only
++    # new pipelines are written.  Opt out: PROTON_FREEBSD_NO_FOSSILIZE=1.
++    if os.environ.get("PROTON_FREEBSD_NO_FOSSILIZE", "0") in ("", "0") \
++            and "FOSSILIZE" not in os.environ \
++            and "STEAM_COMPAT_SHADER_PATH" in os.environ \
++            and os.path.exists("/usr/local/share/vulkan/implicit_layer.d/VkLayer_fossilize.json"):
++        _foz_dir = os.path.join(os.environ["STEAM_COMPAT_SHADER_PATH"], "fozpipelinesv6")
++        try:
++            os.makedirs(_foz_dir, exist_ok=True)
++            _foz_old = sorted(f for f in os.listdir(_foz_dir)
++                              if f.startswith("freebsd_pipeline_cache.") and f.endswith(".foz"))
++            os.environ["FOSSILIZE"] = "1"
++            os.environ["FOSSILIZE_DUMP_PATH"] = os.path.join(_foz_dir, "freebsd_pipeline_cache")
++            if _foz_old:
++                os.environ["FOSSILIZE_DUMP_PATH_READ_ONLY"] = ";".join(os.path.join(_foz_dir, f) for f in _foz_old)
++        except OSError:
++            pass
+ 
+ def file_exists(s, *, follow_symlinks):
+     if follow_symlinks:
+@@ -418,6 +481,9 @@
+ #
+ # On failure, returns None
+ def find_nvidia_wine_dll_dir():
++    if not sys.platform.startswith("linux"):
++        # link_map/dlinfo layout and the nvidia/wine dir are Linux driver specifics
++        return None
+     try:
+         libdl = CDLL("libdl.so.2")
+     except (OSError):
+@@ -1584,12 +1650,7 @@
+                 "1233570", #Mirror's Edge Catalyst
+                 "292030", #The Witcher 3: Wild Hunt - Remastered
+                 ]:
+-            try:
+-                with open('/proc/modules') as f:
+-                    drivers = set([line.partition(' ')[0] for line in f.read().splitlines()])
+-                    if not drivers.intersection({'nvidia', 'nouveau', 'nova'}):
+-                        ret.add("disablenvapi")
+-            except OSError:
++            if not utilities.is_driver_loaded({'nvidia', 'nouveau', 'nova'}):
+                 ret.add("disablenvapi")
+ 
+ 
+@@ -1815,7 +1876,11 @@
+             dllpaths.append(os.environ["WINEDLLPATH"])
+         self.env["WINEDLLPATH"] = ':'.join(dllpaths)
+ 
+-        self.env["GST_PLUGIN_SYSTEM_PATH_1_0"] = ':'.join([lib + "/gstreamer-1.0" for lib in ld_library_path])
++        if sys.platform.startswith("linux"):
++            self.env["GST_PLUGIN_SYSTEM_PATH_1_0"] = ':'.join([lib + "/gstreamer-1.0" for lib in ld_library_path])
++        else:
++            # FreeBSD: no bundled Linux GStreamer; let it use the system plugin dir
++            self.env.pop("GST_PLUGIN_SYSTEM_PATH_1_0", "")
+         self.env["WINE_GST_REGISTRY_DIR"] = g_compatdata.path("gstreamer-1.0/")
+ 
+         if "STEAM_COMPAT_MEDIA_PATH" in os.environ:
+@@ -2021,7 +2086,8 @@
+         #Custom options
+         self.check_environment("PROTON_USE_WOW64", "wow64")
+         # Enable wine-nvml by default on Nvidia (experimental)
+-        if utilities.is_driver_loaded({'nvidia'}):
++        # (not on FreeBSD: wine-nvml's unix half is a Linux .so)
++        if sys.platform.startswith("linux") and utilities.is_driver_loaded({'nvidia'}):
+             self.compat_config.add("nvml")
+         self.check_environment("PROTON_NVIDIA_LIBS", "nvidialibs")
+         self.check_environment("PROTON_NVIDIA_LIBS_NO_32BIT", "nvidialibsno32")
+@@ -2526,7 +2592,7 @@
+             if len(sys.argv) >= 3 and sys.argv[2].startswith('/'):
+                 log(sys.argv[2])
+                 log("Executable is a unix path, launching with 'umu.exe'.")
+-                if g_proton.host_pe_arch == "x86_64-windows":
++                if g_proton.host_pe_arch == "x86_64-windows" and file_exists(g_proton.lib_dir + "/wine/x86_64-unix/wine-preloader", follow_symlinks=True):
+                     #run with winepreloader directly to avoid restart through start.exe
+                     self.env["WINELOADERNOEXEC"] = "1"
+                     argv = [g_proton.lib_dir + "/wine/x86_64-unix/wine-preloader", g_proton.lib_dir + "/wine/x86_64-unix/wine", "c:\\windows\\system32\\umu.exe"]
+@@ -2538,7 +2604,7 @@
+         else:
+             if "UMU_ID" in os.environ:
+                 append_to_env_str(self.env, "WINEDLLOVERRIDES", "lsteamclient=d", ";")
+-            if g_proton.host_pe_arch == "x86_64-windows":
++            if g_proton.host_pe_arch == "x86_64-windows" and file_exists(g_proton.lib_dir + "/wine/x86_64-unix/wine-preloader", follow_symlinks=True):
+                 #run with winepreloader directly to avoid restart through start.exe
+                 self.env["WINELOADERNOEXEC"] = "1"
+                 argv = [g_proton.lib_dir + "/wine/x86_64-unix/wine-preloader", g_proton.lib_dir + "/wine/x86_64-unix/wine", "c:\\windows\\system32\\steam.exe"]
