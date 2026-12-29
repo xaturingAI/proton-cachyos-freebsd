@@ -2926,3 +2926,7 @@ counts for both, and for other EAC/Proton games.
    GNU-ld layout (R E at 0), package-tests on the staged files 15/15. The 20261204 release
    tarball had never been extracted in ~/src/work-full (install-release.sh "not a Proton
    release"); extracted from distfiles (sha256 = distinfo).
+   _66 started no game (Steam: exit code 1 at once): the hand-extracted release never got the
+   port post-patch, so protonfixes checks.py opened /proc/sys/fs/file-max (FileNotFoundError,
+   ~/.cache/proton-cachyos/last-launch.log). Patched the release dir, _67 (17:36): package-tests
+   19/19 with new launcher_* checks (installed _66: 4 FAIL).

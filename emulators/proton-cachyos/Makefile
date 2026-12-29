@@ -1,6 +1,6 @@
 PORTNAME=	proton-cachyos
 DISTVERSION=	11.0.${CACHYOS_DATE}
-PORTREVISION=	66
+PORTREVISION=	67
 CATEGORIES=	emulators
 
 MAINTAINER=	180729034+xaturingAI@users.noreply.github.com
