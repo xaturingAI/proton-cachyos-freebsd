@@ -13,6 +13,8 @@
  *     ("shim_ioctl_impl(...) is not implemented").  Now unknown requests
  *     return -1 ENOTTY (25), as the module's raw ioctl syscall already
  *     does; FIONREAD still answers.
+ *  5. readlink of /proc/self/fd/N for a file under /compat/linux (Steam's
+ *     /dev/shm objects) said /compat/linux/dev/shm/...; now /dev/shm/... (PLAN 138)
  *  4. opendir@GLIBC_2.2.5: errno came back in FreeBSD numbers (ELOOP 62 =
  *     Linux ECOMM, ENAMETOOLONG 63 = Linux ENOSR).  Now Linux 40 / 36.
  * Build and run:
@@ -20,6 +22,7 @@
  *   c6-shim-env ./eac_libc_gaps <dir>/eac-glibc/libc.so.6 */
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -158,6 +161,32 @@ int main(int argc, char **argv)
         snprintf(path, sizeof(path), "%s/loop", dir);
         unlink(path);
         rmdir(dir);
+    }
+
+    /* 5. (PLAN 138) a file under the Linuxulator root, as Steam's
+     * /dev/shm/u1001-Shm_* objects are: readlink(/proc/self/fd/N) must name
+     * it /dev/shm/..., not /compat/linux/dev/shm/... */
+    {
+        ssize_t (*l_readlink)(const char *, char *, size_t) =
+            (ssize_t (*)(const char *, char *, size_t))dlvsym(sl, "readlink", "GLIBC_2.2.5");
+        char shm[128], want[128], fdp[64], got[512];
+        int fd;
+        ssize_t n2;
+
+        snprintf(shm, sizeof(shm), "/compat/linux/dev/shm/eac_libc_gaps.%d", (int)getpid());
+        snprintf(want, sizeof(want), "/dev/shm/eac_libc_gaps.%d", (int)getpid());
+        fd = open(shm, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (!l_readlink || fd < 0)
+            check("readlink of a /compat/linux/dev/shm file", 0, l_readlink ? "cannot create the file" : "readlink missing");
+        else
+        {
+            snprintf(fdp, sizeof(fdp), "/proc/self/fd/%d", fd);
+            n2 = l_readlink(fdp, got, sizeof(got) - 1);
+            got[n2 > 0 ? n2 : 0] = 0;
+            check("readlink(/proc/self/fd/N) of Steam-style shm = /dev/shm/...", n2 > 0 && !strcmp(got, want), got);
+            close(fd);
+            unlink(shm);
+        }
     }
 
     puts(ok ? "PASS" : "FAIL");

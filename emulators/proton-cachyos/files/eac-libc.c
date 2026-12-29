@@ -564,6 +564,32 @@ static int shm_name_at(uintptr_t a, char *out, size_t size, uint64_t *dev, unsig
     return found;
 }
 
+/*
+ * A FreeBSD path as a Linux program sees it (PLAN 138).  Files that Linux
+ * programs (Steam, its overlay) create under the Linuxulator's emulation
+ * root, /compat/linux by default, appear to them without that prefix:
+ * Steam's /dev/shm/u1001-Shm_* objects are /compat/linux/dev/shm/... here,
+ * and EAC's module read that prefix back through readlink(/proc/self/fd/N).
+ * Linux has no such directory.  The root is compat.linux.emul_path, read
+ * once.  Returns `p` past the prefix, or `p` unchanged.
+ */
+static const char *lnx_view_path(const char *p)
+{
+    static char root[256];
+    static size_t rlen = (size_t)-1;
+    size_t len = sizeof(root);
+
+    if (rlen == (size_t)-1)
+    {
+        if (sysctlbyname("compat.linux.emul_path", root, &len, NULL, 0) != 0 || !root[0])
+            strcpy(root, "/compat/linux");
+        rlen = strlen(root);
+        while (rlen > 1 && root[rlen - 1] == '/') root[--rlen] = 0;  /* no trailing slash */
+    }
+    if (p && rlen > 1 && !strncmp(p, root, rlen) && p[rlen] == '/') return p + rlen;
+    return p;
+}
+
 static int fd_link_logged;
 static int proc_fd_link(const char *path, char *out, size_t size, long *ret)
 {
@@ -598,7 +624,7 @@ static int proc_fd_link(const char *path, char *out, size_t size, long *ret)
     }
     else if ((kf.kf_type == KF_TYPE_VNODE || kf.kf_type == KF_TYPE_DEV || kf.kf_type == KF_TYPE_PTS ||
               kf.kf_type == KF_TYPE_FIFO) && kf.kf_path[0])
-        n = snprintf(tmp, sizeof(tmp), "%s", kf.kf_path);
+        n = snprintf(tmp, sizeof(tmp), "%s", lnx_view_path(kf.kf_path));   /* PLAN 138 */
     /* Linux's names for its anonymous-inode fds (PLAN 87); libc6-shim's epoll
      * is a kqueue */
     else if (kf.kf_type == KF_TYPE_KQUEUE)   n = snprintf(tmp, sizeof(tmp), "anon_inode:[eventpoll]");
@@ -1443,7 +1469,7 @@ static long proc_maps_fd(pid_t pid, long lflags)
         if (kve->kve_type == KVME_TYPE_GUARD) continue;      /* Linux shows no guard entries */
         if (kve->kve_type == KVME_TYPE_VNODE)
         {
-            name = kve->kve_path;
+            name = lnx_view_path(kve->kve_path);     /* no /compat/linux prefix (PLAN 138) */
             off = (unsigned long)kve->kve_offset;
             dev = kve->kve_vn_fsid;
             ino = (unsigned long)kve->kve_vn_fileid;

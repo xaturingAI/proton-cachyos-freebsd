@@ -2930,3 +2930,26 @@ counts for both, and for other EAC/Proton games.
    port post-patch, so protonfixes checks.py opened /proc/sys/fs/file-max (FileNotFoundError,
    ~/.cache/proton-cachyos/last-launch.log). Patched the release dir, _67 (17:36): package-tests
    19/19 with new launcher_* checks (installed _66: 4 FAIL).
+
+138. **2026-12-29 17:55-18:20: _67 NIGHTREIGN run: EAC 301, module in the game, still offline; EOS never makes the 0xE08 lookup. _68: Linux paths, +sync names, kept logs, launcher regenerated.**
+   _67 run (owner, launch options EAC_LIBC_TRACE=1 ... WINE_EOS_HOLD_E08=15000): 301, no bootstrapper
+   crash this time, no `module ioctl(` / `module signal(SIGSYS` lines (the module uses neither), no
+   shim abort. In the game (01b4) the module hooks rtld r_debug_state (patched jmp, 75567.198) and the
+   stand-in's mmap (mprotect 7/5 from caller 0x26838ee54); nothing touches ntdll/kernelbase/kernel32.
+   EOS 1.19.0.7 (same DLL since Dec 25): Platform_Create at 75569.103, then LdrGetDllHandleEx
+   ntdll/kernel32, env EOS_INVITEID .. EOS_USE_ANTICHEATCLIENTNULL, and at 75569.111 "Anti-cheat client
+   not available": 0 "EOS GetProcAddress" lines, so the 0xE08 lookup and the 15 s hold never ran. EOS
+   decides before any GetProcAddress; what it checks is not in the log yet.
+   Differences seen: readlink(/proc/self/fd/N) of Steam's shm = /compat/linux/dev/shm/u1001-Shm_* (Linux:
+   /dev/shm/...); glibc syscall(274 get_robust_list) -> shim fake empty list (fine).
+   Earlier evidence lost: every run rewrites ~/steam-<appid>-<build>.log (the PLAN 131 log with the
+   lookup is gone).
+   _68: (1) stand-in lnx_view_path(): readlink and maps drop compat.linux.emul_path; eac_libc_gaps.c
+   check 5 (installed _67 FAIL, new PASS). (2) patch-dlls_ntdll_unix_sync.c: NtOpenSection traces its
+   name under +sync, like NtOpenEvent/NtOpenMutant (next run: +sync,+file,+reg in the game WINEDEBUG).
+   (3) freebsd-run.sh keeps the last 3 logs per game in ~/proton-logs/ (waitforexitandrun only).
+   (4) Found: the port never regenerated SUB_FILES on incremental builds, so _6x shipped the Dec 6
+   freebsd-run.sh, without the Hearth Steam bridge (PLAN 103). Owner: keep plain launches; the bridge
+   is now opt-in (PROTON_HEARTH_BRIDGE=1). rebuild-port.sh runs `make apply-slist`; package test
+   launcher_freebsd-run.sh compares the shipped launcher with the template.
+   Next: Linux reference capture (tools/linux-ref-capture/capture.sh, owner on Linux) vs this run.

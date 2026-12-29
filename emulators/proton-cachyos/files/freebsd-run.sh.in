@@ -50,6 +50,27 @@ find_runtime() {
 [ -n "${PROTON_EAC_RUNTIME:-}" ] || { r=$(find_runtime '*EasyAntiCheat Runtime*') && export PROTON_EAC_RUNTIME="$r"; }
 [ -n "${PROTON_BATTLEYE_RUNTIME:-}" ] || { r=$(find_runtime '*BattlEye Runtime*') && export PROTON_BATTLEYE_RUNTIME="$r"; }
 
+# PROTON_LOG runs: keep earlier logs of this game.  Proton writes the same
+# file name every run (~/steam-<appid>-<build>.log), so the next run used to
+# overwrite the evidence of the last one (PLAN 138).  Before the game run
+# (verb waitforexitandrun, not Steam's other calls), move the old log to
+# ~/proton-logs/ with its date, and keep the newest 3 per game there: these
+# logs reach gigabytes.
+if [ -n "${PROTON_LOG:-}" ] && [ "${PROTON_LOG}" != 0 ] && [ "${1:-}" = waitforexitandrun ] && [ -n "${SteamAppId:-}" ]; then
+	logdir="${PROTON_LOG_DIR:-$HOME}"
+	keep="$HOME/proton-logs"
+	for old in "$logdir"/steam-"$SteamAppId"-*.log "$logdir"/steam-"$SteamAppId".log; do
+		[ -f "$old" ] || continue
+		mkdir -p "$keep"
+		base=$(basename "$old" .log)
+		mv "$old" "$keep/$base.$(date -r "$old" +%Y%m%d-%H%M%S).log"
+	done
+	if [ -d "$keep" ]; then
+		# newest first; drop everything after the third for this game
+		ls -t "$keep"/steam-"$SteamAppId"[.-]*.log 2>/dev/null | tail -n +4 | while IFS= read -r f; do rm -f "$f"; done
+	fi
+fi
+
 # Steam discards a compat tool's stderr; keep the last launch's output.
 exec 2>"$cache/last-launch.log"
 echo "proton-cachyos (FreeBSD): $(date) SteamAppId=${SteamAppId:-?}" >&2
@@ -62,10 +83,14 @@ echo "$TOOLDIR/proton $*" >&2
 # own Play sets HEARTH_STEAMCLIENT_LINK) starts a game, Hearth runs it with
 # its own Steam client and Steam's command; it exits 97 having started
 # nothing when it cannot (game not in its library, no sign-in), and the
-# game then starts the plain way. PROTON_NO_HEARTH_BRIDGE=1 turns it off.
+# game then starts the plain way.
+# Opt-in (PLAN 138): PROTON_HEARTH_BRIDGE=1 turns it on.  The packages up to
+# _67 shipped a Dec 6 launcher without this block (the port never regenerated
+# its SUB_FILES), so plain launches are what every recent EAC run used; the
+# owner keeps it that way until the EAC comparison is done.
 hearth="${HEARTH_BIN:-$HOME/.local/bin/hearth}"
 if [ "${1:-}" = waitforexitandrun ] && [ -z "${HEARTH_STEAMCLIENT_LINK:-}" ] && \
-   [ -z "${PROTON_NO_HEARTH_BRIDGE:-}" ] && [ -n "${SteamAppId:-}" ] && [ -x "$hearth" ]; then
+   [ "${PROTON_HEARTH_BRIDGE:-0}" = 1 ] && [ -n "${SteamAppId:-}" ] && [ -x "$hearth" ]; then
 	echo "Hearth Steam bridge: $hearth steam-bridge" >&2
 	"$hearth" steam-bridge -- "${LSU_SHIM_WRAPPER:-c6-shim-env}" "$TOOLDIR/proton" "$@"
 	rc=$?
