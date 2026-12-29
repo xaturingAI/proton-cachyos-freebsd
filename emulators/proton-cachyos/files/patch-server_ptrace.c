@@ -1,6 +1,6 @@
---- server/ptrace.c.orig	2026-12-07 23:52:33 UTC
+--- server/ptrace.c.orig	2026-12-13 22:41:15 UTC
 +++ server/ptrace.c
-@@ -370,6 +370,55 @@ static int read_process_memory_vm( struct thread *thre
+@@ -370,6 +370,114 @@ static int read_process_memory_vm( struct thread *thre
      set_error( STATUS_PARTIAL_COPY );
      return 0;
  }
@@ -25,6 +25,59 @@
 +    return format;
 +}
 +
++/* procvm.ko (Hearth kmod/procvm, PLAN 82): process_vm_readv/writev as
++ * native syscalls with dynamic numbers, found by module name.  Same checks
++ * as /proc/<pid>/mem, but one syscall per access instead of open + pread +
++ * close.  Returns the syscall number, or -1 when the module is not loaded
++ * (then the procfs path below is used).  Looked up again after a failure,
++ * so loading the module while wineserver runs takes effect. */
++#include <sys/param.h>
++#include <sys/module.h>
++#include <sys/syscall.h>
++#include <sys/uio.h>
++static int procvm_nr[2] = { -1, -1 };
++
++static int procvm_lookup( int write )
++{
++    if (procvm_nr[write] == -1)
++    {
++        struct module_stat ms;
++        int id = modfind( write ? "sys/procvm_writev" : "sys/procvm_readv" );
++        memset( &ms, 0, sizeof(ms) );
++        ms.version = sizeof(ms);
++        if (id != -1 && !modstat( id, &ms ))
++        {
++            /* If the module is unloaded later, its old syscall number is
++             * unused and the kernel would send SIGSYS, killing wineserver
++             * and every Wine process; ignored, the call returns ENOSYS and
++             * we fall back below.  wineserver does not use SIGSYS itself. */
++            signal( SIGSYS, SIG_IGN );
++            procvm_nr[write] = ms.data.intval;
++        }
++    }
++    return procvm_nr[write];
++}
++
++/* one procvm copy; -2 when procvm is unavailable (fall back), else bytes or -1 */
++static ssize_t procvm_copy( int write, pid_t pid, void *local, client_ptr_t remote, data_size_t size )
++{
++    struct iovec l = { local, size }, r = { (void *)(ULONG_PTR)remote, size };
++    int nr = procvm_lookup( write );
++    ssize_t len;
++
++    if (nr == -1) return -2;
++    /* syscall() is variadic: counts and flags are unsigned long in the
++     * kernel's view; plain int literals leave the upper half of their
++     * registers undefined (the kernel then saw a huge count: EINVAL) */
++    len = syscall( nr, pid, &l, (unsigned long)1, &r, (unsigned long)1, (unsigned long)0 );
++    if (len == -1 && errno == ENOSYS)        /* module unloaded: look it up again next time */
++    {
++        procvm_nr[write] = -1;
++        return -2;
++    }
++    return len;
++}
++
 +/* returns an fd on the target's mem file, or -1 to fall back to ptrace */
 +static int open_process_mem( struct thread *thread, int flags )
 +{
@@ -46,6 +99,12 @@
 +        set_error( STATUS_ACCESS_DENIED );
 +        return 0;
 +    }
++    if ((len = procvm_copy( 0, thread->unix_pid, dest, ptr, size )) != -2)
++    {
++        if (len == size) return 1;
++        set_error( STATUS_PARTIAL_COPY );
++        return 0;
++    }
 +    if ((fd = open_process_mem( thread, O_RDONLY )) == -1) return -1;
 +    len = pread( fd, dest, size, (off_t)ptr );
 +    close( fd );
@@ -56,7 +115,7 @@
  #else
  static int read_process_memory_vm( struct thread *thread, client_ptr_t ptr, data_size_t size, char *dest )
  {
-@@ -403,6 +452,26 @@ static int write_process_memory_vm( struct thread *thr
+@@ -403,6 +511,29 @@ static int write_process_memory_vm( struct thread *thr
      }
  
      if (written) *written = max( len, 0 );
@@ -76,9 +135,12 @@
 +        set_error( STATUS_ACCESS_DENIED );
 +        return 0;
 +    }
-+    if ((fd = open_process_mem( thread, O_WRONLY )) == -1) return -1;
-+    len = pwrite( fd, src, size, (off_t)ptr );
-+    close( fd );
++    if ((len = procvm_copy( 1, thread->unix_pid, (void *)src, ptr, size )) == -2)
++    {
++        if ((fd = open_process_mem( thread, O_WRONLY )) == -1) return -1;
++        len = pwrite( fd, src, size, (off_t)ptr );
++        close( fd );
++    }
 +    if (written) *written = len > 0 ? len : 0;
      if (len != size) set_error( STATUS_PARTIAL_COPY );
      return len == size;

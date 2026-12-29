@@ -56,4 +56,20 @@ echo "proton-cachyos (FreeBSD): $(date) SteamAppId=${SteamAppId:-?}" >&2
 echo "STEAM_COMPAT_DATA_PATH=${STEAM_COMPAT_DATA_PATH:-unset}" >&2
 echo "PROTON_EAC_RUNTIME=${PROTON_EAC_RUNTIME:-unset} PROTON_BATTLEYE_RUNTIME=${PROTON_BATTLEYE_RUNTIME:-unset}" >&2
 echo "$TOOLDIR/proton $*" >&2
+# Hearth's Steam bridge (PLAN 103). Our Wine cannot load Valve's Linux
+# steamclient.so, so a game Valve's client starts here has no Steam API
+# (HD2: "must be launched from Steam"). When Steam (not Hearth: Hearth's
+# own Play sets HEARTH_STEAMCLIENT_LINK) starts a game, Hearth runs it with
+# its own Steam client and Steam's command; it exits 97 having started
+# nothing when it cannot (game not in its library, no sign-in), and the
+# game then starts the plain way. PROTON_NO_HEARTH_BRIDGE=1 turns it off.
+hearth="${HEARTH_BIN:-$HOME/.local/bin/hearth}"
+if [ "${1:-}" = waitforexitandrun ] && [ -z "${HEARTH_STEAMCLIENT_LINK:-}" ] && \
+   [ -z "${PROTON_NO_HEARTH_BRIDGE:-}" ] && [ -n "${SteamAppId:-}" ] && [ -x "$hearth" ]; then
+	echo "Hearth Steam bridge: $hearth steam-bridge" >&2
+	"$hearth" steam-bridge -- "${LSU_SHIM_WRAPPER:-c6-shim-env}" "$TOOLDIR/proton" "$@"
+	rc=$?
+	[ "$rc" -ne 97 ] && exit "$rc"
+	echo "Hearth Steam bridge not used (see above); plain launch" >&2
+fi
 exec "${LSU_SHIM_WRAPPER:-c6-shim-env}" "$TOOLDIR/proton" "$@"

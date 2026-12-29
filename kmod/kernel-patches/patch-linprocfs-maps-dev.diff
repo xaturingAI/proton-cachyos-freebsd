@@ -1,0 +1,45 @@
+diff --git a/sys/compat/linprocfs/linprocfs.c b/sys/compat/linprocfs/linprocfs.c
+index df34348..e134dce 100644
+--- a/sys/compat/linprocfs/linprocfs.c
++++ b/sys/compat/linprocfs/linprocfs.c
+@@ -1310,6 +1310,7 @@ linprocfs_doprocmaps(PFS_FILL_ARGS)
+ 	char *name = "", *freename = NULL;
+ 	const char *l_map_str;
+ 	ino_t ino;
++	dev_t fsid;		/* Hearth: device of the mapped file (vattr va_fsid) */
+ 	int error;
+ 	struct vnode *vp;
+ 	struct vattr vat;
+@@ -1357,6 +1358,7 @@ linprocfs_doprocmaps(PFS_FILL_ARGS)
+ 		last_timestamp = map->timestamp;
+ 		vm_map_unlock_read(map);
+ 		ino = 0;
++		fsid = NODEV;		/* Hearth: no file -> printed as 00:00, as Linux does */
+ 		if (lobj) {
+ 			vp = vm_object_vnode(lobj);
+ 			if (vp != NULL)
+@@ -1369,6 +1371,7 @@ linprocfs_doprocmaps(PFS_FILL_ARGS)
+ 				vn_lock(vp, LK_SHARED | LK_RETRY);
+ 				VOP_GETATTR(vp, &vat, td->td_ucred);
+ 				ino = vat.va_fileid;
++				fsid = vat.va_fsid;	/* Hearth: the file's device, as stat() reports it */
+ 				vput(vp);
+ 			} else if (SV_PROC_ABI(p) == SV_ABI_LINUX) {
+ 				/*
+@@ -1395,8 +1398,14 @@ linprocfs_doprocmaps(PFS_FILL_ARGS)
+ 		    (e_prot & VM_PROT_EXECUTE)?"x":"-",
+ 		    private ? "p" : "s",
+ 		    (u_long)off,
+-		    0,
+-		    0,
++		    /*
++		     * Hearth: Linux prints the mapped file's device here; 0:0
++		     * made a maps line disagree with stat() of the same file.
++		     * Encoded as the Linuxulator's stat() encodes st_dev
++		     * (linux_new_encode_dev), so the two match.
++		     */
++		    linux_encode_major(fsid),	/* Hearth: 12-bit Linux major */
++		    linux_encode_minor(fsid),	/* Hearth: 20-bit Linux minor */
+ 		    (u_long)ino,
+ 		    *name ? "     " : " ",
+ 		    name

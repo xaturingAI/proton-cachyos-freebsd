@@ -1,0 +1,1361 @@
+--- a/sys/compat/linux/linux_socket.h
++++ b/sys/compat/linux/linux_socket.h
+@@ -71,6 +71,88 @@
+ 	l_size_t	cmsg_len;
+ 	l_int		cmsg_level;
+ 	l_int		cmsg_type;
++};
++
++/*
++ * Hearth PLAN 135: Linux's struct in_pktinfo, the data of an IP_PKTINFO
++ * control message (recvmsg: where a datagram arrived; sendmsg: which
++ * source address to use).  FreeBSD has no IPv4 pktinfo of its own; the
++ * Linuxulator builds this from IP_RECVDSTADDR + IP_RECVIF and turns the
++ * sendmsg form into IP_SENDSRCADDR.
++ */
++struct l_in_pktinfo {
++	l_int		ipi_ifindex;	/* interface the datagram came in on */
++	struct in_addr	ipi_spec_dst;	/* local address (reply source) */
++	struct in_addr	ipi_addr;	/* header destination address */
++};
++
++/*
++ * Hearth PLAN 135: Linux's struct tcp_info (include/uapi/linux/tcp.h,
++ * Linux 6.7+, 248 bytes).  Every 64-bit field sits on an 8-byte offset, so
++ * the layout is the same for 64-bit and 32-bit Linux programs.  Linux
++ * copies min(optlen, sizeof) and programs built against older headers ask
++ * for less; that is fine.
++ */
++struct l_tcp_info {
++	uint8_t		tcpi_state;		/* Linux TCP_* state number */
++	uint8_t		tcpi_ca_state;
++	uint8_t		tcpi_retransmits;
++	uint8_t		tcpi_probes;
++	uint8_t		tcpi_backoff;
++	uint8_t		tcpi_options;		/* TCPI_OPT_* (same bits) */
++	uint8_t		tcpi_wscale;		/* snd:4 (low), rcv:4 (high) */
++	uint8_t		tcpi_flags;		/* app_limited:1, fastopen:2 */
++	uint32_t	tcpi_rto;		/* usec */
++	uint32_t	tcpi_ato;
++	uint32_t	tcpi_snd_mss;
++	uint32_t	tcpi_rcv_mss;
++	uint32_t	tcpi_unacked;
++	uint32_t	tcpi_sacked;
++	uint32_t	tcpi_lost;
++	uint32_t	tcpi_retrans;
++	uint32_t	tcpi_fackets;
++	uint32_t	tcpi_last_data_sent;	/* msec */
++	uint32_t	tcpi_last_ack_sent;
++	uint32_t	tcpi_last_data_recv;
++	uint32_t	tcpi_last_ack_recv;
++	uint32_t	tcpi_pmtu;
++	uint32_t	tcpi_rcv_ssthresh;
++	uint32_t	tcpi_rtt;		/* usec */
++	uint32_t	tcpi_rttvar;		/* usec */
++	uint32_t	tcpi_snd_ssthresh;	/* segments (FreeBSD: bytes) */
++	uint32_t	tcpi_snd_cwnd;		/* segments (FreeBSD: bytes) */
++	uint32_t	tcpi_advmss;
++	uint32_t	tcpi_reordering;
++	uint32_t	tcpi_rcv_rtt;
++	uint32_t	tcpi_rcv_space;		/* bytes */
++	uint32_t	tcpi_total_retrans;
++	uint64_t	tcpi_pacing_rate;
++	uint64_t	tcpi_max_pacing_rate;
++	uint64_t	tcpi_bytes_acked;
++	uint64_t	tcpi_bytes_received;
++	uint32_t	tcpi_segs_out;
++	uint32_t	tcpi_segs_in;
++	uint32_t	tcpi_notsent_bytes;
++	uint32_t	tcpi_min_rtt;
++	uint32_t	tcpi_data_segs_in;
++	uint32_t	tcpi_data_segs_out;
++	uint64_t	tcpi_delivery_rate;
++	uint64_t	tcpi_busy_time;
++	uint64_t	tcpi_rwnd_limited;
++	uint64_t	tcpi_sndbuf_limited;
++	uint32_t	tcpi_delivered;
++	uint32_t	tcpi_delivered_ce;
++	uint64_t	tcpi_bytes_sent;
++	uint64_t	tcpi_bytes_retrans;
++	uint32_t	tcpi_dsack_dups;
++	uint32_t	tcpi_reord_seen;
++	uint32_t	tcpi_rcv_ooopack;
++	uint32_t	tcpi_snd_wnd;
++	uint32_t	tcpi_rcv_wnd;
++	uint32_t	tcpi_rehash;
++	uint16_t	tcpi_total_rto;
++	uint16_t	tcpi_total_rto_recoveries;
++	uint32_t	tcpi_total_rto_time;
+ };
+ 
+ /* Ancillary data object information macros */
+--- a/sys/compat/linux/linux_socket.c
++++ b/sys/compat/linux/linux_socket.c
+@@ -34,6 +34,7 @@
+ #include <sys/limits.h>
+ #include <sys/malloc.h>
+ #include <sys/mbuf.h>
++#include <sys/priv.h>		/* Hearth PLAN 135: SO_PRIORITY > 6 */
+ #include <sys/proc.h>
+ #include <sys/protosw.h>
+ #include <sys/socket.h>
+@@ -47,10 +48,12 @@
+ #include <security/audit/audit.h>
+ 
+ #include <net/if.h>
++#include <net/if_dl.h>		/* Hearth PLAN 135: IP_RECVIF data */
+ #include <net/vnet.h>
+ #include <netinet/in.h>
+ #include <netinet/ip.h>
+ #include <netinet/tcp.h>
++#include <netinet/tcp_fsm.h>	/* Hearth PLAN 135: TCPS_* for TCP_INFO */
+ #ifdef INET6
+ #include <netinet/ip6.h>
+ #include <netinet6/ip6_var.h>
+@@ -72,6 +75,9 @@
+ #include <compat/linux/linux_time.h>
+ #include <compat/linux/linux_util.h>
+ 
++/* Hearth PLAN 135: Linux struct tcp_info is 248 bytes on every ABI. */
++CTASSERT(sizeof(struct l_tcp_info) == 248);
++
+ _Static_assert(offsetof(struct l_ifreq, ifr_ifru) ==
+     offsetof(struct ifreq, ifr_ifru),
+     "Linux ifreq members names should be equal to FreeeBSD");
+@@ -589,8 +595,7 @@
+ 	case LINUX_TCP_KEEPCNT:
+ 		return (TCP_KEEPCNT);
+ 	case LINUX_TCP_INFO:
+-		LINUX_RATELIMIT_MSG_OPT1(
+-		    "unsupported TCP socket option TCP_INFO (%d)", opt);
++		/* Hearth PLAN 135: getsockopt handles it (linux_get_tcp_info). */
+ 		return (-2);
+ 	case LINUX_TCP_MD5SIG:
+ 		return (TCP_MD5SIG);
+@@ -664,6 +669,9 @@
+ 		return (LINUX_IP_RECVORIGDSTADDR);
+ 	case IP_RECVTOS:
+ 		return (LINUX_IP_TOS);
++	case IP_RECVDSTADDR:
++		/* Hearth PLAN 135: only our IP_PKTINFO turns this on. */
++		return (LINUX_IP_PKTINFO);
+ 	}
+ 	return (-1);
+ }
+@@ -1449,6 +1457,43 @@
+ 				goto bad;
+ 
+ 			/*
++			 * Hearth PLAN 135: Linux IP_PKTINFO on send picks the
++			 * source address (ipi_spec_dst); FreeBSD's form is
++			 * IP_SENDSRCADDR.  Linux ignores ipi_addr on send.  An
++			 * interface index alone (spec_dst 0) cannot be
++			 * expressed on FreeBSD, so that one is dropped, as
++			 * other ancillary data on inet sockets is below.
++			 */
++			if (linux_cmsg.cmsg_level == IPPROTO_IP &&
++			    linux_cmsg.cmsg_type == LINUX_IP_PKTINFO) {
++				struct l_in_pktinfo lpi;
++
++				if (sa_family != AF_INET)
++					goto next;
++				if (linux_cmsg.cmsg_len <
++				    L_CMSG_HDRSZ + sizeof(lpi))
++					goto bad;		/* EINVAL */
++				error = copyin(LINUX_CMSG_DATA(ptr_cmsg), &lpi,
++				    sizeof(lpi));
++				if (error != 0)
++					goto bad;
++				error = EINVAL;
++				if (lpi.ipi_spec_dst.s_addr == INADDR_ANY)
++					goto next;
++				len = sizeof(struct in_addr);
++				if (datalen + CMSG_SPACE(len) > MCLBYTES)
++					goto bad;
++				cmsg = data;
++				cmsg->cmsg_level = IPPROTO_IP;
++				cmsg->cmsg_type = IP_SENDSRCADDR;
++				cmsg->cmsg_len = CMSG_LEN(len);
++				memcpy(CMSG_DATA(cmsg), &lpi.ipi_spec_dst, len);
++				data = (char *)data + CMSG_SPACE(len);
++				datalen += CMSG_SPACE(len);
++				goto next;
++			}
++
++			/*
+ 			 * Now we support only SCM_RIGHTS and SCM_CRED,
+ 			 * so return EINVAL in any other cmsg_type
+ 			 */
+@@ -1754,9 +1799,32 @@
+ 	return (error);
+ }
+ 
++/*
++ * Hearth PLAN 135: FreeBSD's IP_RECVDSTADDR (destination address) plus the
++ * arrival interface index from IP_RECVIF become Linux's struct in_pktinfo.
++ * ipi_spec_dst is the address a reply would come from: for a unicast
++ * datagram that is its destination (broadcast/multicast keep it too).
++ */
+ static int
++recvmsg_scm_ip_pktinfo(l_int ifindex, socklen_t *datalen, void **data,
++    void **udata)
++{
++	struct l_in_pktinfo *pi;
++
++	if (*datalen < sizeof(struct in_addr))
++		return (EINVAL);		/* malformed kernel cmsg */
++	pi = malloc(sizeof(*pi), M_LINUX, M_WAITOK | M_ZERO); /* freed by caller */
++	pi->ipi_ifindex = ifindex;
++	memcpy(&pi->ipi_addr, *data, sizeof(struct in_addr));
++	pi->ipi_spec_dst = pi->ipi_addr;
++	*data = *udata = pi;
++	*datalen = sizeof(*pi);
++	return (0);
++}
++
++static int
+ recvmsg_scm_ipproto_ip(l_int msg_type, l_int lmsg_type, socklen_t *datalen,
+-    void **data, void **udata)
++    void **data, void **udata, l_int pktinfo_ifindex)
+ {
+ 	int error;
+ 
+@@ -1766,6 +1834,10 @@
+ 		error = recvmsg_scm_ip_origdstaddr(datalen, data,
+ 		    udata);
+ 		break;
++	case IP_RECVDSTADDR:		/* Hearth PLAN 135 */
++		error = recvmsg_scm_ip_pktinfo(pktinfo_ifindex, datalen, data,
++		    udata);
++		break;
+ 	}
+ 
+ 	return (error);
+@@ -1787,6 +1859,7 @@
+ 	caddr_t outbuf;
+ 	void *data, *udata;
+ 	int error, skiped;
++	l_int pktinfo_ifindex;		/* Hearth PLAN 135: from IP_RECVIF */
+ 
+ 	error = copyin(msghdr, &l_msghdr, sizeof(l_msghdr));
+ 	if (error != 0)
+@@ -1852,8 +1925,25 @@
+ 	msg->msg_control = mtod(control, struct cmsghdr *);
+ 	msg->msg_controllen = control->m_len;
+ 	outbuf = PTRIN(l_msghdr.msg_control);
++	/*
++	 * Hearth PLAN 135: find the arrival interface (IP_RECVIF) first; it
++	 * goes into the IP_PKTINFO built from IP_RECVDSTADDR below.
++	 */
++	pktinfo_ifindex = 0;
+ 	for (m = control; m != NULL; m = m->m_next) {
+ 		cm = mtod(m, struct cmsghdr *);
++		if (cm->cmsg_level == IPPROTO_IP &&
++		    cm->cmsg_type == IP_RECVIF &&
++		    cm->cmsg_len >= CMSG_LEN(offsetof(struct sockaddr_dl,
++		    sdl_index) + sizeof(u_short)))
++			pktinfo_ifindex =
++			    ((struct sockaddr_dl *)CMSG_DATA(cm))->sdl_index;
++	}
++	for (m = control; m != NULL; m = m->m_next) {
++		cm = mtod(m, struct cmsghdr *);
++		/* Hearth PLAN 135: IP_RECVIF is merged into IP_PKTINFO. */
++		if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_RECVIF)
++			continue;
+ 		lcm->cmsg_type = bsd_to_linux_cmsg_type(p, cm->cmsg_type,
+ 		    cm->cmsg_level);
+ 		lcm->cmsg_level = bsd_to_linux_sockopt_level(cm->cmsg_level);
+@@ -1875,7 +1965,8 @@
+ 		switch (cm->cmsg_level) {
+ 		case IPPROTO_IP:
+ 			error = recvmsg_scm_ipproto_ip(cm->cmsg_type,
+-			    lcm->cmsg_type, &datalen, &data, &udata);
++			    lcm->cmsg_type, &datalen, &data, &udata,
++			    pktinfo_ifindex);
+  			break;
+ 		case SOL_SOCKET:
+ 			error = recvmsg_scm_sol_socket(td, cm->cmsg_type,
+@@ -2049,8 +2140,310 @@
+ {
+ 
+ 	return (kern_shutdown(td, args->s, args->how));
++}
++
++/*
++ * Hearth PLAN 135: Linux socket options FreeBSD lacks or names differently.
++ * Linux programs (Steam, Wine's Linux build, game network code, glibc)
++ * set these and treat an error as a broken network:
++ *   IP_MTU_DISCOVER / IPV6_MTU_DISCOVER  -> IP_DONTFRAG / IPV6_DONTFRAG
++ *   IP_PKTINFO                           -> IP_RECVDSTADDR + IP_RECVIF
++ *   SO_PRIORITY                          -> accepted (see below)
++ *   TCP_INFO                             -> FreeBSD TCP_INFO, re-laid out
++ */
++
++/* Defined further down; the option helpers below copy results out with it. */
++static int linux_sockopt_copyout(struct thread *, void *, socklen_t,
++    struct linux_getsockopt_args *);
++
++/* Linux IP_PMTUDISC_* values (include/uapi/linux/in.h). */
++#define	LINUX_IP_PMTUDISC_DONT		0	/* never set DF */
++#define	LINUX_IP_PMTUDISC_WANT		1	/* Linux default */
++#define	LINUX_IP_PMTUDISC_DO		2	/* always set DF */
++#define	LINUX_IP_PMTUDISC_PROBE		3	/* DF, ignore path MTU */
++#define	LINUX_IP_PMTUDISC_OMIT		5	/* highest valid value */
++
++/* Linux SO_PRIORITY values an unprivileged process may set (sock.c). */
++#define	LINUX_SO_PRIORITY_USER_MAX	6
++
++/*
++ * Hearth PLAN 135: read an int option value the way Linux's ip_setsockopt
++ * does: a full int if the caller gave one, else a single byte.
++ */
++static int
++linux_sockopt_getint(l_uintptr_t uval, l_int optlen, int *val)
++{
++	u_char c;			/* one-byte form */
++	int error;
++
++	if (optlen >= (l_int)sizeof(int))
++		return (copyin(PTRIN(uval), val, sizeof(int)));
++	if (optlen < 1)
++		return (EINVAL);	/* Linux: -EINVAL */
++	error = copyin(PTRIN(uval), &c, 1);
++	if (error == 0)
++		*val = c;
++	return (error);
++}
++
++/*
++ * Hearth PLAN 135: return an int option value the way Linux does: copy
++ * min(optlen, sizeof(int)) bytes (Linux also allows a 1-byte buffer for
++ * small IP option values) and write the length back.
++ */
++static int
++linux_sockopt_putint(struct thread *td, struct linux_getsockopt_args *args,
++    int val)
++{
++	socklen_t len;			/* caller's buffer size */
++	u_char c;			/* one-byte form */
++	int error;
++
++	error = copyin(PTRIN(args->optlen), &len, sizeof(len));
++	if (error != 0)
++		return (error);
++	if ((int)len < 0)
++		return (EINVAL);
++	if (len < sizeof(int) && len > 0 && val >= 0 && val <= 255) {
++		c = val;
++		len = 1;
++		return (linux_sockopt_copyout(td, &c, len, args));
++	}
++	if (len < sizeof(int))
++		return (EINVAL);
++	return (linux_sockopt_copyout(td, &val, sizeof(int), args));
++}
++
++/* Hearth PLAN 135: the socket's type (SOCK_STREAM, ...) and domain. */
++static int
++linux_sockopt_sotype(struct thread *td, int s, int *type, int *domain)
++{
++	socklen_t len;
++	int error;
++
++	len = sizeof(*type);
++	error = kern_getsockopt(td, s, SOL_SOCKET, SO_TYPE, type,
++	    UIO_SYSSPACE, &len);
++	if (error == 0) {
++		len = sizeof(*domain);
++		error = kern_getsockopt(td, s, SOL_SOCKET, SO_DOMAIN, domain,
++		    UIO_SYSSPACE, &len);
++	}
++	return (error);
++}
++
++/*
++ * Hearth PLAN 135: IP_MTU_DISCOVER / IPV6_MTU_DISCOVER (set).
++ * Linux: DO and PROBE send datagrams with "don't fragment", DONT and WANT
++ * let them fragment (WANT also learns the path MTU).  FreeBSD's TCP always
++ * does path-MTU discovery, so on a stream socket every value is accepted
++ * and changes nothing, as WANT is Linux's default.  On datagram and raw
++ * sockets the DF choice maps onto IP_DONTFRAG (IPv4) / IPV6_DONTFRAG.
++ */
++static int
++linux_set_mtu_discover(struct thread *td, struct linux_setsockopt_args *args,
++    bool v6)
++{
++	int error, val, type, domain, dontfrag;
++
++	error = linux_sockopt_getint(args->optval, args->optlen, &val);
++	if (error != 0)
++		return (error);
++	if (val < LINUX_IP_PMTUDISC_DONT || val > LINUX_IP_PMTUDISC_OMIT)
++		return (EINVAL);		/* Linux: -EINVAL */
++	error = linux_sockopt_sotype(td, args->s, &type, &domain);
++	if (error != 0)
++		return (error);
++	if (type == SOCK_STREAM)
++		return (0);			/* TCP: PMTUD always on */
++	dontfrag = (val == LINUX_IP_PMTUDISC_DO ||
++	    val == LINUX_IP_PMTUDISC_PROBE);
++	/* An IPv6 socket carries IPv4 traffic too: use the IPv6 option. */
++	if (v6 || domain == AF_INET6)
++		return (kern_setsockopt(td, args->s, IPPROTO_IPV6,
++		    IPV6_DONTFRAG, &dontfrag, UIO_SYSSPACE, sizeof(dontfrag)));
++	return (kern_setsockopt(td, args->s, IPPROTO_IP, IP_DONTFRAG,
++	    &dontfrag, UIO_SYSSPACE, sizeof(dontfrag)));
+ }
+ 
++/*
++ * Hearth PLAN 135: IP_MTU_DISCOVER / IPV6_MTU_DISCOVER (get).  FreeBSD
++ * keeps only the DF bit, so the answer is DO when DF is on and WANT (Linux's
++ * default) when it is off; a program that set DONT reads back WANT, PROBE
++ * reads back DO.  Stream sockets always say WANT.
++ */
++static int
++linux_get_mtu_discover(struct thread *td, struct linux_getsockopt_args *args,
++    bool v6)
++{
++	socklen_t len;
++	int error, type, domain, dontfrag;
++
++	error = linux_sockopt_sotype(td, args->s, &type, &domain);
++	if (error != 0)
++		return (error);
++	if (type == SOCK_STREAM)
++		return (linux_sockopt_putint(td, args, LINUX_IP_PMTUDISC_WANT));
++	len = sizeof(dontfrag);
++	if (v6 || domain == AF_INET6)
++		error = kern_getsockopt(td, args->s, IPPROTO_IPV6,
++		    IPV6_DONTFRAG, &dontfrag, UIO_SYSSPACE, &len);
++	else
++		error = kern_getsockopt(td, args->s, IPPROTO_IP, IP_DONTFRAG,
++		    &dontfrag, UIO_SYSSPACE, &len);
++	if (error != 0)
++		return (error);
++	return (linux_sockopt_putint(td, args, dontfrag != 0 ?
++	    LINUX_IP_PMTUDISC_DO : LINUX_IP_PMTUDISC_WANT));
++}
++
++/*
++ * Hearth PLAN 135: IP_PKTINFO (set).  Linux then attaches an IP_PKTINFO
++ * control message (arrival interface + destination address) to every
++ * received datagram.  FreeBSD delivers the same two facts as separate
++ * IP_RECVIF and IP_RECVDSTADDR messages; linux_recvmsg_common() merges
++ * them back into one Linux IP_PKTINFO.
++ */
++static int
++linux_set_ip_pktinfo(struct thread *td, struct linux_setsockopt_args *args)
++{
++	int error, val;
++
++	error = linux_sockopt_getint(args->optval, args->optlen, &val);
++	if (error != 0)
++		return (error);
++	val = (val != 0);		/* Linux treats any non-zero as on */
++	error = kern_setsockopt(td, args->s, IPPROTO_IP, IP_RECVDSTADDR,
++	    &val, UIO_SYSSPACE, sizeof(val));
++	if (error == 0)
++		error = kern_setsockopt(td, args->s, IPPROTO_IP, IP_RECVIF,
++		    &val, UIO_SYSSPACE, sizeof(val));
++	return (error);
++}
++
++/* Hearth PLAN 135: IP_PKTINFO (get): on when IP_RECVDSTADDR is on. */
++static int
++linux_get_ip_pktinfo(struct thread *td, struct linux_getsockopt_args *args)
++{
++	socklen_t len;
++	int error, val;
++
++	len = sizeof(val);
++	error = kern_getsockopt(td, args->s, IPPROTO_IP, IP_RECVDSTADDR,
++	    &val, UIO_SYSSPACE, &len);
++	if (error != 0)
++		return (error);
++	return (linux_sockopt_putint(td, args, val != 0));
++}
++
++/*
++ * Hearth PLAN 135: SO_PRIORITY (set).  Linux stores a per-socket priority
++ * that only its traffic-control layer reads; without qdisc rules it changes
++ * nothing on the wire.  FreeBSD has no such field (the closest, SO_VLAN_PCP,
++ * would add 802.1Q tags to frames, which Linux does not do), so the option
++ * is checked exactly as Linux checks it (int, 0..6 for everyone, any value
++ * for a privileged process, else EPERM) and then accepted without effect.
++ * getsockopt answers 0, Linux's default.
++ */
++static int
++linux_set_so_priority(struct thread *td, struct linux_setsockopt_args *args)
++{
++	struct file *fp;
++	int error, val;
++
++	if (args->optlen < (l_int)sizeof(int))
++		return (EINVAL);		/* Linux sock_setsockopt */
++	error = copyin(PTRIN(args->optval), &val, sizeof(val));
++	if (error != 0)
++		return (error);
++	error = getsock(td, args->s, &cap_setsockopt_rights, &fp);
++	if (error != 0)
++		return (error);			/* EBADF / ENOTSOCK as Linux */
++	fdrop(fp, td);
++	if ((val < 0 || val > LINUX_SO_PRIORITY_USER_MAX) &&
++	    priv_check(td, PRIV_NETINET_RAW) != 0)
++		return (EPERM);			/* Linux: needs CAP_NET_ADMIN */
++	return (0);
++}
++
++/* Hearth PLAN 135: FreeBSD TCPS_* state -> Linux TCP_* state number. */
++static uint8_t
++linux_tcp_state(int bsd_state)
++{
++
++	switch (bsd_state) {
++	case TCPS_ESTABLISHED:	return (1);	/* TCP_ESTABLISHED */
++	case TCPS_SYN_SENT:	return (2);	/* TCP_SYN_SENT */
++	case TCPS_SYN_RECEIVED:	return (3);	/* TCP_SYN_RECV */
++	case TCPS_FIN_WAIT_1:	return (4);	/* TCP_FIN_WAIT1 */
++	case TCPS_FIN_WAIT_2:	return (5);	/* TCP_FIN_WAIT2 */
++	case TCPS_TIME_WAIT:	return (6);	/* TCP_TIME_WAIT */
++	case TCPS_CLOSED:	return (7);	/* TCP_CLOSE */
++	case TCPS_CLOSE_WAIT:	return (8);	/* TCP_CLOSE_WAIT */
++	case TCPS_LAST_ACK:	return (9);	/* TCP_LAST_ACK */
++	case TCPS_LISTEN:	return (10);	/* TCP_LISTEN */
++	case TCPS_CLOSING:	return (11);	/* TCP_CLOSING */
++	}
++	return (7);				/* unknown: report closed */
++}
++
++/*
++ * Hearth PLAN 135: TCP_INFO (get).  FreeBSD's struct tcp_info was built
++ * to match Linux's first 104 bytes, but the state numbers differ and
++ * FreeBSD counts cwnd/ssthresh in bytes where Linux counts segments.
++ * Fill a Linux struct from FreeBSD's and copy out as much as the caller
++ * asked for (Linux: min(optlen, sizeof)).
++ */
++static int
++linux_get_tcp_info(struct thread *td, struct linux_getsockopt_args *args)
++{
++	struct tcp_info bti;		/* FreeBSD's answer */
++	struct l_tcp_info lti;		/* what Linux would return */
++	socklen_t len, blen;
++	uint32_t mss;
++	int error;
++
++	error = copyin(PTRIN(args->optlen), &len, sizeof(len));
++	if (error != 0)
++		return (error);
++	if ((int)len < 0)
++		return (EINVAL);
++	blen = sizeof(bti);
++	error = kern_getsockopt(td, args->s, IPPROTO_TCP, TCP_INFO, &bti,
++	    UIO_SYSSPACE, &blen);
++	if (error != 0)
++		return (error);			/* not a TCP socket, ... */
++	memset(&lti, 0, sizeof(lti));
++	lti.tcpi_state = linux_tcp_state(bti.tcpi_state);
++	/* TCPI_OPT_TIMESTAMPS/SACK/WSCALE/ECN share bits 0x1..0x8. */
++	lti.tcpi_options = bti.tcpi_options & 0x0f;
++	lti.tcpi_wscale = bti.tcpi_snd_wscale | (bti.tcpi_rcv_wscale << 4);
++	lti.tcpi_rto = bti.tcpi_rto;			/* usec both */
++	lti.tcpi_snd_mss = bti.tcpi_snd_mss;
++	lti.tcpi_rcv_mss = bti.tcpi_rcv_mss;
++	lti.tcpi_last_data_recv = bti.tcpi_last_data_recv; /* msec both */
++	lti.tcpi_rtt = bti.tcpi_rtt;			/* usec both */
++	lti.tcpi_rttvar = bti.tcpi_rttvar;
++	mss = bti.tcpi_snd_mss != 0 ? bti.tcpi_snd_mss : 1;
++	lti.tcpi_snd_cwnd = bti.tcpi_snd_cwnd / mss;	/* bytes -> segs */
++	/* FreeBSD's "no threshold yet" is a huge byte count; Linux 0x7fffffff. */
++	lti.tcpi_snd_ssthresh = bti.tcpi_snd_ssthresh >= 0x7fffffff / mss * mss ?
++	    0x7fffffff : bti.tcpi_snd_ssthresh / mss;
++	lti.tcpi_advmss = bti.tcpi_snd_mss;
++	lti.tcpi_pmtu = bti.tcpi_snd_mss + 40;		/* MSS + IP/TCP hdr */
++	lti.tcpi_reordering = 3;			/* Linux default */
++	lti.tcpi_rcv_space = bti.tcpi_rcv_space;
++	lti.tcpi_rcv_ssthresh = bti.tcpi_rcv_space;
++	lti.tcpi_total_retrans = bti.tcpi_snd_rexmitpack;
++	lti.tcpi_rcv_ooopack = bti.tcpi_rcv_ooopack;
++	lti.tcpi_snd_wnd = bti.tcpi_snd_wnd;
++	lti.tcpi_rcv_wnd = bti.tcpi_rcv_space;
++	lti.tcpi_delivered_ce = bti.tcpi_delivered_ce;
++	if (len > sizeof(lti))
++		len = sizeof(lti);
++	return (linux_sockopt_copyout(td, &lti, len, args));
++}
++
+ int
+ linux_setsockopt(struct thread *td, struct linux_setsockopt_args *args)
+ {
+@@ -2063,6 +2456,15 @@
+ 	int error, level, name, val;
+ 
+ 	level = linux_to_bsd_sockopt_level(args->level);
++	/* Hearth PLAN 135: Linux-only options handled above. */
++	if (level == SOL_SOCKET && args->optname == LINUX_SO_PRIORITY)
++		return (linux_set_so_priority(td, args));
++	if (level == IPPROTO_IP && args->optname == LINUX_IP_MTU_DISCOVER)
++		return (linux_set_mtu_discover(td, args, false));
++	if (level == IPPROTO_IPV6 && args->optname == LINUX_IPV6_MTU_DISCOVER)
++		return (linux_set_mtu_discover(td, args, true));
++	if (level == IPPROTO_IP && args->optname == LINUX_IP_PKTINFO)
++		return (linux_set_ip_pktinfo(td, args));
+ 	switch (level) {
+ 	case SOL_SOCKET:
+ 		name = linux_to_bsd_so_sockopt(args->optname);
+@@ -2260,6 +2662,24 @@
+ 	int error, level, name, newval;
+ 
+ 	level = linux_to_bsd_sockopt_level(args->level);
++	/* Hearth PLAN 135: Linux-only options handled above. */
++	if (level == SOL_SOCKET && args->optname == LINUX_SO_PRIORITY) {
++		struct file *fp;		/* only to validate the fd */
++
++		error = getsock(td, args->s, &cap_getsockopt_rights, &fp);
++		if (error != 0)
++			return (error);
++		fdrop(fp, td);
++		return (linux_sockopt_putint(td, args, 0));	/* Linux default */
++	}
++	if (level == IPPROTO_IP && args->optname == LINUX_IP_MTU_DISCOVER)
++		return (linux_get_mtu_discover(td, args, false));
++	if (level == IPPROTO_IPV6 && args->optname == LINUX_IPV6_MTU_DISCOVER)
++		return (linux_get_mtu_discover(td, args, true));
++	if (level == IPPROTO_IP && args->optname == LINUX_IP_PKTINFO)
++		return (linux_get_ip_pktinfo(td, args));
++	if (level == IPPROTO_TCP && args->optname == LINUX_TCP_INFO)
++		return (linux_get_tcp_info(td, args));
+ 	switch (level) {
+ 	case SOL_SOCKET:
+ 		switch (args->optname) {
+--- a/sys/compat/linsysfs/linsysfs_net.c
++++ b/sys/compat/linsysfs/linsysfs_net.c
+@@ -196,7 +196,73 @@
+ 	return (error == -1 ? ERANGE : error);
+ }
+ 
++/*
++ * Hearth PLAN 135: /sys/class/net/<if>/operstate, as Linux prints it.
++ * Linux programs (NetworkManager-style checks, Steam, Wine's network code
++ * on Linux) read this to see whether an interface is usable. Linux rules:
++ * an interface the admin took down is "down"; a link the driver reports
++ * up is "up", down is "down"; a link with no state (loopback) is "unknown".
++ */
+ static int
++linsysfs_if_operstate(PFS_FILL_ARGS)
++{
++	struct epoch_tracker et;
++	const char *state;
++	if_t ifp;
++	int error;
++
++	CURVNET_SET(TD_TO_VNET(td));
++	NET_EPOCH_ENTER(et);
++	ifp = ifname_linux_to_ifp(td, pn->pn_parent->pn_name);
++	if (ifp != NULL) {
++		/* Hearth PLAN 135: admin-down (no IFF_UP) is always "down". */
++		if ((if_getflags(ifp) & IFF_UP) == 0)
++			state = "down";
++		/* Hearth PLAN 135: otherwise follow the driver's link state. */
++		else if (if_getlinkstate(ifp) == LINK_STATE_UP)
++			state = "up";
++		else if (if_getlinkstate(ifp) == LINK_STATE_DOWN)
++			state = "down";
++		else
++			state = "unknown";	/* loopback, tunnels: as Linux */
++		error = sbuf_printf(sb, "%s\n", state);
++	} else
++		error = ENOENT;
++	NET_EPOCH_EXIT(et);
++	CURVNET_RESTORE();
++	return (error == -1 ? ERANGE : error);
++}
++
++/*
++ * Hearth PLAN 135: /sys/class/net/<if>/carrier, as Linux prints it:
++ * "1" when the link has a carrier, "0" when not. Linux refuses the read
++ * with EINVAL while the interface is admin-down, so we do the same.
++ * Interfaces without a link state (loopback) have a carrier on Linux.
++ */
++static int
++linsysfs_if_carrier(PFS_FILL_ARGS)
++{
++	struct epoch_tracker et;
++	if_t ifp;
++	int error;
++
++	CURVNET_SET(TD_TO_VNET(td));
++	NET_EPOCH_ENTER(et);
++	ifp = ifname_linux_to_ifp(td, pn->pn_parent->pn_name);
++	if (ifp == NULL)
++		error = ENOENT;
++	else if ((if_getflags(ifp) & IFF_UP) == 0)
++		error = EINVAL;		/* Hearth PLAN 135: Linux: not running */
++	else
++		/* Hearth PLAN 135: only an explicit "link down" means no carrier. */
++		error = sbuf_printf(sb, "%d\n",
++		    if_getlinkstate(ifp) == LINK_STATE_DOWN ? 0 : 1);
++	NET_EPOCH_EXIT(et);
++	CURVNET_RESTORE();
++	return (error == -1 ? ERANGE : error);
++}
++
++static int
+ linsysfs_if_visible(PFS_VIS_ARGS)
+ {
+ 	struct ifp_nodes_queue *nq, *nq_tmp;
+@@ -253,6 +319,11 @@
+ 		    NULL, NULL, NULL, PFS_RD);
+ 		pfs_create_file(nic, NULL, "type", &linsysfs_if_type, NULL,
+ 		    NULL, NULL, PFS_RD);
++		/* Hearth PLAN 135: link state files Linux programs read. */
++		pfs_create_file(nic, NULL, "operstate", &linsysfs_if_operstate,
++		    NULL, NULL, NULL, PFS_RD);
++		pfs_create_file(nic, NULL, "carrier", &linsysfs_if_carrier,
++		    NULL, NULL, NULL, PFS_RD);
+ 	}
+ 	/*
+ 	 * There is a small window between registering the if_arrival
+--- a/sys/modules/linprocfs/Makefile
++++ b/sys/modules/linprocfs/Makefile
+@@ -2,7 +2,7 @@
+ 
+ KMOD=	linprocfs
+ SRCS=	vnode_if.h \
+-	device_if.h bus_if.h opt_inet.h \
++	device_if.h bus_if.h opt_inet.h opt_inet6.h \
+ 	linprocfs.c
+ 
+ .if !defined(KERNBUILDDIR)
+--- a/sys/compat/linprocfs/linprocfs.c
++++ b/sys/compat/linprocfs/linprocfs.c
+@@ -40,6 +40,7 @@
+  */
+ 
+ #include "opt_inet.h"
++#include "opt_inet6.h"	/* Hearth PLAN 135: /proc/net tcp6, udp6, if_inet6 */
+ 
+ #include <sys/param.h>
+ #include <sys/stat.h>	/* Hearth PLAN 132 */
+@@ -88,6 +89,18 @@
+ #include <net/route.h>
+ #include <net/route/nhop.h>
+ #include <net/route/route_ctl.h>
++#include <net/if_dl.h>		/* Hearth PLAN 135: /proc/net/arp */
++#include <sys/un.h>		/* Hearth PLAN 135: /proc/net/unix */
++#include <sys/socketvar.h>	/* Hearth PLAN 135: xsocket (before unpcb.h) */
++#include <sys/unpcb.h>		/* Hearth PLAN 135: xunpcb */
++#include <netinet/in.h>
++#include <netinet/in_pcb.h>	/* Hearth PLAN 135: xinpcb */
++#include <netinet/tcp_fsm.h>	/* Hearth PLAN 135: TCPS_* */
++#include <netinet/tcp_var.h>	/* Hearth PLAN 135: xtcpcb */
++#ifdef INET6
++#include <netinet6/in6_var.h>	/* Hearth PLAN 135: /proc/net/if_inet6 */
++#include <netinet6/scope6_var.h>
++#endif
+ 
+ #include <vm/vm.h>
+ #include <vm/vm_extern.h>
+@@ -113,6 +126,7 @@
+ #include <compat/linux/linux_mib.h>
+ #include <compat/linux/linux_misc.h>
+ #include <compat/linux/linux_util.h>
++#include <compat/linux/linux_sockino.h>	/* Hearth PLAN 135 */
+ #include <fs/pseudofs/pseudofs.h>
+ #include <fs/procfs/procfs.h>
+ 
+@@ -1668,11 +1682,505 @@
+ 	rib_walk(fibnum, AF_INET, false, linux_route_print, &w);
+ 	NET_EPOCH_EXIT(et);
+ 	CURVNET_RESTORE();
++
++	return (0);
++}
++
++/*
++ * Hearth PLAN 135: the rest of Linux's /proc/net: tcp, tcp6, udp, udp6,
++ * unix, if_inet6 and arp.  Linux programs read these to list connections,
++ * find the process that owns a socket (the inode column matches
++ * readlink("/proc/<pid>/fd/N") = "socket:[inode]", see linux_sockino.h),
++ * find IPv6 addresses and neighbours.  Wine's Linux build answers
++ * GetTcpTable/GetUdpTable/GetIpNetTable from them; Steam and ss/netstat
++ * read them too.
++ *
++ * The data comes from the same sysctls netstat(1), sockstat(1) and arp(8)
++ * use (net.inet.tcp.pcblist, net.inet.udp.pcblist, net.local.*.pcblist,
++ * the routing socket's NET_RT_FLAGS dump), so this code never takes a
++ * socket or PCB lock itself and sees only what the reader may see
++ * (cr_canseeinpcb).  Formats follow Linux 6.x seq_show functions.
++ */
++
++#define	LINPROCFS_NET_MAXBUF	(32 * 1024 * 1024)	/* sanity cap */
++
++/*
++ * Hearth PLAN 135: fetch a whole sysctl table into a new M_TEMP buffer.
++ * Asks for the size, adds room for sockets created meanwhile, retries if
++ * the table grew anyway.  The caller frees *bufp.
++ */
++static int
++linprocfs_net_fetch(struct thread *td, int *mib, u_int miblen,
++    const char *name, char **bufp, size_t *lenp)
++{
++	size_t len, got;		/* buffer size / bytes returned */
++	char *buf;
++	int error, tries;
++
++	*bufp = NULL;
++	for (tries = 0; tries < 5; tries++) {
++		len = 0;
++		if (mib != NULL)
++			error = kernel_sysctl(td, mib, miblen, NULL, &len,
++			    NULL, 0, &len, 0);
++		else
++			error = kernel_sysctlbyname(td, __DECONST(char *, name),
++			    NULL, &len, NULL, 0, &len, 0);
++		if (error != 0)
++			return (error);
++		len += len / 4 + 4096;		/* growth while we copy */
++		if (len > LINPROCFS_NET_MAXBUF)
++			return (ENOMEM);
++		buf = malloc(len, M_TEMP, M_WAITOK);
++		got = len;
++		if (mib != NULL)
++			error = kernel_sysctl(td, mib, miblen, buf, &got,
++			    NULL, 0, &got, 0);
++		else
++			error = kernel_sysctlbyname(td, __DECONST(char *, name),
++			    buf, &got, NULL, 0, &got, 0);
++		if (error == 0) {
++			*bufp = buf;
++			*lenp = got;
++			return (0);
++		}
++		free(buf, M_TEMP);
++		if (error != ENOMEM)
++			return (error);
++	}
++	return (ENOMEM);
++}
++
++/* Hearth PLAN 135: FreeBSD TCPS_* -> Linux TCP_* state (include/net/tcp_states.h). */
++static int
++linprocfs_tcp_state(int bsd)
++{
++
++	switch (bsd) {
++	case TCPS_ESTABLISHED:	return (1);
++	case TCPS_SYN_SENT:	return (2);
++	case TCPS_SYN_RECEIVED:	return (3);
++	case TCPS_FIN_WAIT_1:	return (4);
++	case TCPS_FIN_WAIT_2:	return (5);
++	case TCPS_TIME_WAIT:	return (6);
++	case TCPS_CLOSED:	return (7);
++	case TCPS_CLOSE_WAIT:	return (8);
++	case TCPS_LAST_ACK:	return (9);
++	case TCPS_LISTEN:	return (10);
++	case TCPS_CLOSING:	return (11);
++	}
++	return (7);
++}
++
++/*
++ * Hearth PLAN 135: one address as Linux prints it.  IPv4: the 32-bit
++ * network-order value printed as a host integer ("%08X", so 127.0.0.1 is
++ * 0100007F on x86).  IPv6: the four 32-bit words the same way.  An IPv6
++ * socket talking IPv4 shows the v4-mapped form ::ffff:a.b.c.d.
++ */
++static void
++linprocfs_net_addr(struct sbuf *sb, const struct xinpcb *xi, bool v6,
++    bool local)
++{
++	const struct in_endpoints *ie = &xi->inp_inc.inc_ie;
++	struct in6_addr a6;
++	uint32_t w[4];
++	uint16_t port;
++
++	port = ntohs(local ? ie->ie_lport : ie->ie_fport);
++	if (!v6) {
++		sbuf_printf(sb, "%08X:%04X",
++		    (local ? ie->ie_laddr : ie->ie_faddr).s_addr, port);
++		return;
++	}
++	if ((xi->inp_vflag & INP_IPV6) == 0) {
++		/* v4 traffic on an IPv6 socket: ::ffff:a.b.c.d */
++		struct in_addr a4 = local ? ie->ie_laddr : ie->ie_faddr;
++
++		memset(&a6, 0, sizeof(a6));
++		a6.s6_addr[10] = a6.s6_addr[11] = 0xff;
++		memcpy(&a6.s6_addr[12], &a4, 4);
++	} else
++		a6 = local ? ie->ie6_laddr : ie->ie6_faddr;
++	if (IN6_IS_SCOPE_LINKLOCAL(&a6) || IN6_IS_ADDR_MC_INTFACELOCAL(&a6))
++		a6.s6_addr[2] = a6.s6_addr[3] = 0;	/* KAME embedded scope */
++	memcpy(w, &a6, sizeof(w));
++	sbuf_printf(sb, "%08X%08X%08X%08X:%04X", w[0], w[1], w[2], w[3], port);
++}
+ 
++/* Hearth PLAN 135: is this PCB listed in the v6 file (tcp6/udp6)? */
++static bool
++linprocfs_net_is_v6(const struct xinpcb *xi)
++{
++
++	if (xi->xi_socket.xso_family != 0)	/* socket still there */
++		return (xi->xi_socket.xso_family == AF_INET6);
++	return ((xi->inp_vflag & INP_IPV6) != 0); /* TIME_WAIT: no socket */
++}
++
++/*
++ * Hearth PLAN 135: /proc/net/tcp and tcp6 (Linux tcp4_seq_show /
++ * tcp6_seq_show).  IPv4 lines are padded to 149 characters as Linux pads
++ * them; IPv6 lines are not.
++ */
++static int
++linprocfs_donettcp_common(PFS_FILL_ARGS, bool v6)
++{
++	struct xinpgen *xig;
++	struct xtcpcb *xt;
++	struct xsocket *xso;
++	struct sbuf *line;
++	char *buf, *cur, *end;
++	size_t len;
++	uint32_t mss;
++	int error, n, state, rx, tx, ssthresh;
++
++	if (v6)
++		sbuf_printf(sb, "  sl  local_address                         "
++		    "remote_address                        st tx_queue "
++		    "rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
++	else
++		sbuf_printf(sb, "%-149s\n", "  sl  local_address rem_address   "
++		    "st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout "
++		    "inode");
++	error = linprocfs_net_fetch(td, NULL, 0, "net.inet.tcp.pcblist",
++	    &buf, &len);
++	if (error != 0)
++		return (0);			/* empty table, as Linux */
++	line = sbuf_new_auto();
++	end = buf + len;
++	xig = (struct xinpgen *)buf;
++	n = 0;
++	for (cur = buf + xig->xig_len; cur + sizeof(ksize_t) <= end;
++	    cur += xt->xt_len) {
++		xt = (struct xtcpcb *)cur;
++		if (xt->xt_len <= sizeof(struct xinpgen) ||
++		    cur + xt->xt_len > end || xt->xt_len < sizeof(*xt))
++			break;			/* trailing xinpgen / short */
++		if (linprocfs_net_is_v6(&xt->xt_inp) != v6)
++			continue;
++		xso = &xt->xt_inp.xi_socket;
++		state = linprocfs_tcp_state(xt->t_state);
++		if (state == 10) {		/* LISTEN: queue lengths */
++			rx = xso->so_qlen;
++			tx = 0;
++		} else {
++			rx = xso->so_rcv.sb_cc;
++			tx = xso->so_snd.sb_cc;
++		}
++		mss = xt->t_maxseg != 0 ? xt->t_maxseg : 1;
++		ssthresh = xt->t_snd_ssthresh >= 0x7fffffff / mss * mss ? -1 :
++		    (int)(xt->t_snd_ssthresh / mss);
++		sbuf_clear(line);
++		sbuf_printf(line, "%4d: ", n++);
++		linprocfs_net_addr(line, &xt->xt_inp, v6, true);
++		sbuf_putc(line, ' ');
++		linprocfs_net_addr(line, &xt->xt_inp, v6, false);
++		sbuf_printf(line, " %02X %08X:%08X %02X:%08lX %08X %5u %8d %u "
++		    "%d %016x %lu %lu %u %u %d",
++		    state, tx, rx, 0, 0UL, 0, xso->so_uid, 0,
++		    linux_socket_ino(xso->xso_so), 1, 0,
++		    20UL, 4UL, 0, xt->t_snd_cwnd / mss,
++		    state == 10 ? (int)xso->so_qlimit : ssthresh);
++		sbuf_finish(line);
++		if (v6)
++			sbuf_printf(sb, "%s\n", sbuf_data(line));
++		else
++			sbuf_printf(sb, "%-149s\n", sbuf_data(line));
++	}
++	sbuf_delete(line);
++	free(buf, M_TEMP);
+ 	return (0);
+ }
+ 
++static int
++linprocfs_donettcp(PFS_FILL_ARGS)
++{
++	return (linprocfs_donettcp_common(PFS_FILL_ARGNAMES, false));
++}
++
++static int
++linprocfs_donettcp6(PFS_FILL_ARGS)
++{
++	return (linprocfs_donettcp_common(PFS_FILL_ARGNAMES, true));
++}
++
+ /*
++ * Hearth PLAN 135: /proc/net/udp and udp6 (Linux udp4_format_sock /
++ * udp6_sock_seq_show).  State is 01 (ESTABLISHED) for a connected socket,
++ * 07 (CLOSE) otherwise.  IPv4 lines are padded to 127 characters.
++ */
++static int
++linprocfs_donetudp_common(PFS_FILL_ARGS, bool v6)
++{
++	struct xinpgen *xig;
++	struct xinpcb *xi;
++	struct xsocket *xso;
++	struct sbuf *line;
++	char *buf, *cur, *end;
++	size_t len;
++	int error, n, state;
++	bool connected;
++
++	if (v6)
++		sbuf_printf(sb, "  sl  local_address                         "
++		    "remote_address                        st tx_queue "
++		    "rx_queue tr tm->when retrnsmt   uid  timeout inode ref "
++		    "pointer drops\n");
++	else
++		sbuf_printf(sb, "%-127s\n", "   sl  local_address rem_address   "
++		    "st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout "
++		    "inode ref pointer drops");
++	error = linprocfs_net_fetch(td, NULL, 0, "net.inet.udp.pcblist",
++	    &buf, &len);
++	if (error != 0)
++		return (0);
++	line = sbuf_new_auto();
++	end = buf + len;
++	xig = (struct xinpgen *)buf;
++	n = 0;
++	for (cur = buf + xig->xig_len; cur + sizeof(ksize_t) <= end;
++	    cur += xi->xi_len) {
++		xi = (struct xinpcb *)cur;
++		if (xi->xi_len <= sizeof(struct xinpgen) ||
++		    cur + xi->xi_len > end || xi->xi_len < sizeof(*xi))
++			break;
++		if (linprocfs_net_is_v6(xi) != v6)
++			continue;
++		xso = &xi->xi_socket;
++		if ((xi->inp_vflag & INP_IPV6) != 0)
++			connected = !IN6_IS_ADDR_UNSPECIFIED(
++			    &xi->inp_inc.inc_ie.ie6_faddr);
++		else
++			connected = xi->inp_inc.inc_ie.ie_faddr.s_addr !=
++			    INADDR_ANY;
++		state = connected ? 1 : 7;
++		sbuf_clear(line);
++		sbuf_printf(line, "%5d: ", n++);
++		linprocfs_net_addr(line, xi, v6, true);
++		sbuf_putc(line, ' ');
++		linprocfs_net_addr(line, xi, v6, false);
++		sbuf_printf(line, " %02X %08X:%08X %02X:%08lX %08X %5u %8d %u "
++		    "%d %016x %u",
++		    state, xso->so_snd.sb_cc, xso->so_rcv.sb_cc, 0, 0UL, 0,
++		    xso->so_uid, 0, linux_socket_ino(xso->xso_so), 2, 0, 0);
++		sbuf_finish(line);
++		if (v6)
++			sbuf_printf(sb, "%s\n", sbuf_data(line));
++		else
++			sbuf_printf(sb, "%-127s\n", sbuf_data(line));
++	}
++	sbuf_delete(line);
++	free(buf, M_TEMP);
++	return (0);
++}
++
++static int
++linprocfs_donetudp(PFS_FILL_ARGS)
++{
++	return (linprocfs_donetudp_common(PFS_FILL_ARGNAMES, false));
++}
++
++static int
++linprocfs_donetudp6(PFS_FILL_ARGS)
++{
++	return (linprocfs_donetudp_common(PFS_FILL_ARGNAMES, true));
++}
++
++/*
++ * Hearth PLAN 135: /proc/net/unix (Linux unix_seq_show):
++ * "Num RefCount Protocol Flags Type St Inode Path".  Flags 00010000 marks
++ * a listening socket; St is 01 unconnected, 03 connected; socket types
++ * (1 stream, 2 dgram, 5 seqpacket) have the same numbers on both systems.
++ */
++static int
++linprocfs_donetunix(PFS_FILL_ARGS)
++{
++	static const char *const lists[] = { "net.local.stream.pcblist",
++	    "net.local.dgram.pcblist", "net.local.seqpacket.pcblist" };
++	struct xunpgen *xug;
++	struct xunpcb *xu;
++	struct xsocket *xso;
++	char *buf, *cur, *end;
++	size_t len, plen;
++	int error, i;
++
++	sbuf_printf(sb, "Num       RefCount Protocol Flags    Type St Inode "
++	    "Path\n");
++	for (i = 0; i < nitems(lists); i++) {
++		error = linprocfs_net_fetch(td, NULL, 0, lists[i], &buf, &len);
++		if (error != 0)
++			continue;
++		end = buf + len;
++		xug = (struct xunpgen *)buf;
++		for (cur = buf + xug->xug_len; cur + sizeof(ksize_t) <= end;
++		    cur += xu->xu_len) {
++			xu = (struct xunpcb *)cur;
++			if (xu->xu_len <= sizeof(struct xunpgen) ||
++			    cur + xu->xu_len > end || xu->xu_len < sizeof(*xu))
++				break;
++			xso = &xu->xu_socket;
++			sbuf_printf(sb, "%016x: %08X %08X %08X %04X %02X %5u",
++			    0, 2, 0,
++			    (xso->so_options & SO_ACCEPTCONN) ? 0x10000 : 0,
++			    xso->so_type,
++			    (xso->so_state & SS_ISCONNECTED) ? 3 : 1,
++			    linux_socket_ino(xso->xso_so));
++			/* own bound path only, as Linux prints it */
++			if (xu->xu_addr.sun_len > offsetof(struct sockaddr_un,
++			    sun_path) && xu->xu_addr.sun_path[0] != '\0') {
++				plen = strnlen(xu->xu_addr.sun_path,
++				    sizeof(xu->xu_addr.sun_path));
++				sbuf_printf(sb, " %.*s", (int)plen,
++				    xu->xu_addr.sun_path);
++			}
++			sbuf_putc(sb, '\n');
++		}
++		free(buf, M_TEMP);
++	}
++	return (0);
++}
++
++#ifdef INET6
++/*
++ * Hearth PLAN 135: /proc/net/if_inet6 (Linux if6_seq_show): one line per
++ * IPv6 address: address (32 hex digits), ifindex, prefix length, scope
++ * (00 global, 10 host, 20 link, 40 site) and flags (Linux IFA_F_*), name.
++ */
++struct linprocfs_inet6_arg {
++	struct sbuf	*sb;
++	if_t		 ifp;
++	char		 name[LINUX_IFNAMSIZ];
++};
++
++static u_int
++linprocfs_donetinet6_addr(void *arg, struct ifaddr *ifa, u_int count)
++{
++	struct linprocfs_inet6_arg *a = arg;
++	struct in6_ifaddr *ia = (struct in6_ifaddr *)ifa;
++	struct in6_addr addr;
++	int scope, flags, i;
++
++	addr = ia->ia_addr.sin6_addr;
++	in6_clearscope(&addr);			/* drop KAME embedded zone */
++	if (IN6_IS_ADDR_LOOPBACK(&addr))
++		scope = 0x10;			/* IFA_HOST */
++	else if (IN6_IS_ADDR_LINKLOCAL(&addr))
++		scope = 0x20;			/* IFA_LINK */
++	else if (IN6_IS_ADDR_SITELOCAL(&addr))
++		scope = 0x40;			/* IFA_SITE */
++	else
++		scope = 0x00;			/* global */
++	flags = 0;
++	if (ia->ia6_flags & IN6_IFF_TEMPORARY)
++		flags |= 0x01;			/* IFA_F_TEMPORARY */
++	if (ia->ia6_flags & IN6_IFF_DUPLICATED)
++		flags |= 0x08;			/* IFA_F_DADFAILED */
++	if (ia->ia6_flags & IN6_IFF_DEPRECATED)
++		flags |= 0x20;			/* IFA_F_DEPRECATED */
++	if (ia->ia6_flags & IN6_IFF_TENTATIVE)
++		flags |= 0x40;			/* IFA_F_TENTATIVE */
++	if ((ia->ia6_flags & (IN6_IFF_AUTOCONF | IN6_IFF_TEMPORARY)) == 0)
++		flags |= 0x80;			/* IFA_F_PERMANENT */
++	for (i = 0; i < 16; i++)
++		sbuf_printf(a->sb, "%02x", addr.s6_addr[i]);
++	sbuf_printf(a->sb, " %02x %02x %02x %02x %8s\n", if_getindex(a->ifp),
++	    in6_mask2len(&ia->ia_prefixmask.sin6_addr, NULL), scope, flags,
++	    a->name);
++	return (1);
++}
++
++static int
++linprocfs_donetinet6_if(if_t ifp, void *arg)
++{
++	struct linprocfs_inet6_arg *a = arg;
++
++	if (ifname_bsd_to_linux_ifp(ifp, a->name, sizeof(a->name)) <= 0)
++		return (0);			/* skip, keep walking */
++	a->ifp = ifp;
++	if_foreach_addr_type(ifp, AF_INET6, linprocfs_donetinet6_addr, a);
++	return (0);
++}
++
++static int
++linprocfs_donetinet6(PFS_FILL_ARGS)
++{
++	struct linprocfs_inet6_arg a = { .sb = sb };
++	struct epoch_tracker et;
++
++	CURVNET_SET(TD_TO_VNET(curthread));
++	NET_EPOCH_ENTER(et);
++	if_foreach(linprocfs_donetinet6_if, &a);
++	NET_EPOCH_EXIT(et);
++	CURVNET_RESTORE();
++	return (0);
++}
++#endif /* INET6 */
++
++/*
++ * Hearth PLAN 135: /proc/net/arp (Linux arp_seq_show): the IPv4 neighbour
++ * table.  Read through the routing socket's NET_RT_FLAGS/RTF_LLINFO dump,
++ * the same data "arp -a" prints.  Flags: 0x2 complete (ATF_COM), 0x4
++ * static (ATF_PERM); HW type 0x1 is Ethernet (Wi-Fi shows as Ethernet on
++ * Linux too).
++ */
++static int
++linprocfs_donetarp(PFS_FILL_ARGS)
++{
++	int mib[6] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS,
++	    RTF_LLINFO };
++	struct rt_msghdr *rtm;
++	struct sockaddr_in *sin;
++	struct sockaddr_dl *sdl;
++	struct epoch_tracker et;
++	char ip[INET_ADDRSTRLEN], hw[18], ifname[LINUX_IFNAMSIZ];
++	char *buf, *cur, *end;
++	u_char *ll;
++	size_t len;
++	if_t ifp;
++	int flags;
++
++	sbuf_printf(sb, "IP address       HW type     Flags       "
++	    "HW address            Mask     Device\n");
++	if (linprocfs_net_fetch(td, mib, nitems(mib), NULL, &buf, &len) != 0)
++		return (0);
++	end = buf + len;
++	for (cur = buf; cur + sizeof(*rtm) <= end; cur += rtm->rtm_msglen) {
++		rtm = (struct rt_msghdr *)cur;
++		if (rtm->rtm_msglen < sizeof(*rtm) ||
++		    cur + rtm->rtm_msglen > end)
++			break;
++		sin = (struct sockaddr_in *)(rtm + 1);
++		sdl = (struct sockaddr_dl *)((char *)sin + SA_SIZE(sin));
++		if ((char *)sdl + sizeof(*sdl) > cur + rtm->rtm_msglen ||
++		    sin->sin_family != AF_INET || sdl->sdl_family != AF_LINK)
++			continue;
++		flags = 0;
++		if (sdl->sdl_alen == 6) {
++			ll = (u_char *)LLADDR(sdl);
++			snprintf(hw, sizeof(hw),
++			    "%02x:%02x:%02x:%02x:%02x:%02x",
++			    ll[0], ll[1], ll[2], ll[3], ll[4], ll[5]);
++			flags |= 0x2;			/* ATF_COM */
++		} else
++			strlcpy(hw, "00:00:00:00:00:00", sizeof(hw));
++		if (rtm->rtm_flags & RTF_STATIC)
++			flags |= 0x4;			/* ATF_PERM */
++		ifname[0] = '\0';
++		NET_EPOCH_ENTER(et);
++		ifp = ifnet_byindex(rtm->rtm_index);
++		if (ifp != NULL)
++			ifname_bsd_to_linux_ifp(ifp, ifname, sizeof(ifname));
++		NET_EPOCH_EXIT(et);
++		inet_ntoa_r(sin->sin_addr, ip);
++		sbuf_printf(sb, "%-16s 0x%-10x0x%-10x%-17s     %-9s %s\n",
++		    ip, 1, flags, hw, "*", ifname);
++	}
++	free(buf, M_TEMP);
++	return (0);
++}
++
++/*
+  * Filler function for proc/sys/kernel/osrelease
+  */
+ static int
+@@ -2506,6 +3014,23 @@
+ 	    PFS_RD);
+ 	pfs_create_file(dir, NULL, "route", &linprocfs_donetroute, NULL, NULL,
+ 	    NULL, PFS_RD);
++	/* Hearth PLAN 135: connection, address and neighbour tables. */
++	pfs_create_file(dir, NULL, "tcp", &linprocfs_donettcp, NULL, NULL,
++	    NULL, PFS_RD);
++	pfs_create_file(dir, NULL, "tcp6", &linprocfs_donettcp6, NULL, NULL,
++	    NULL, PFS_RD);
++	pfs_create_file(dir, NULL, "udp", &linprocfs_donetudp, NULL, NULL,
++	    NULL, PFS_RD);
++	pfs_create_file(dir, NULL, "udp6", &linprocfs_donetudp6, NULL, NULL,
++	    NULL, PFS_RD);
++	pfs_create_file(dir, NULL, "unix", &linprocfs_donetunix, NULL, NULL,
++	    NULL, PFS_RD);
++#ifdef INET6
++	pfs_create_file(dir, NULL, "if_inet6", &linprocfs_donetinet6, NULL,
++	    NULL, NULL, PFS_RD);
++#endif
++	pfs_create_file(dir, NULL, "arp", &linprocfs_donetarp, NULL, NULL,
++	    NULL, PFS_RD);
+ 
+ 	/* /proc/<pid>/... */
+ 	pfs_create_dir(root, &dir, "pid", NULL, NULL, NULL, PFS_PROCDEP);
+--- a/sys/fs/fdescfs/fdesc_vnops.c
++++ b/sys/fs/fdescfs/fdesc_vnops.c
+@@ -58,6 +58,7 @@
+ #include <sys/vnode.h>
+ 
+ #include <fs/fdescfs/fdesc.h>
++#include <compat/linux/linux_sockino.h>	/* Hearth PLAN 135 */
+ 
+ #define	NFDCACHE 4
+ #define FD_NHASH(ix) \
+@@ -793,6 +794,17 @@
+ 			fullpath = freepath;
+ 		} else
+ 			fullpath = "anon_inode:[unknown]";
++		break;
++	case DTYPE_SOCKET:
++		/*
++		 * Hearth PLAN 135: Linux shows a socket as "socket:[<inode>]";
++		 * the number matches the inode column of linprocfs's
++		 * /proc/net/tcp, udp, unix (one formula: linux_sockino.h).
++		 */
++		freepath = malloc(32, M_TEMP, M_WAITOK);	/* freed below */
++		snprintf(freepath, 32, "socket:[%u]",
++		    linux_socket_ino((uintptr_t)fp->f_data));
++		fullpath = freepath;
+ 		break;
+ 	default:
+ 		fullpath = "anon_inode:[unknown]";
+--- a/sys/compat/linux/linux_sockino.h
++++ b/sys/compat/linux/linux_sockino.h
+@@ -0,0 +1,35 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Hearth PLAN 135: the "inode" number a Linux program sees for a socket.
++ *
++ * Linux gives every socket an inode number.  It shows up in two places
++ * that programs match against each other: readlink("/proc/<pid>/fd/N")
++ * says "socket:[<inode>]", and the last-but-few column of /proc/net/tcp,
++ * udp, unix (and their 6 forms) carries the same number.  Tools such as
++ * ss/netstat -p, and Wine's network code on Linux (GetExtendedTcpTable
++ * owner PIDs), find which process owns a connection this way.
++ *
++ * FreeBSD sockets have no inode, so fdescfs (readlink) and linprocfs
++ * (/proc/net/...) both derive one from the kernel address of the struct
++ * socket.  The two modules must use the same formula: it lives here only.
++ * The address is shifted and cut to 32 bits so no kernel pointer leaks
++ * out; sockets are at least 16-byte aligned UMA items inside one KVA
++ * range, so live sockets get distinct numbers.  0 means "no socket"
++ * (Linux prints 0 for TIME_WAIT entries too).
++ */
++#ifndef _LINUX_SOCKINO_H_
++#define	_LINUX_SOCKINO_H_
++
++static __inline uint32_t
++linux_socket_ino(uint64_t so_kva)
++{
++	uint32_t ino;
++
++	if (so_kva == 0)		/* no socket behind this entry */
++		return (0);
++	ino = (uint32_t)(so_kva >> 4);	/* drop alignment bits, keep 32 */
++	return (ino != 0 ? ino : 1);	/* 0 is reserved for "none" */
++}
++
++#endif /* _LINUX_SOCKINO_H_ */

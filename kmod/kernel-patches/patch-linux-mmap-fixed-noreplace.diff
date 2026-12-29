@@ -1,0 +1,94 @@
+diff -ruN a/sys/compat/linux/linux_mmap.c b/sys/compat/linux/linux_mmap.c
+--- a/sys/compat/linux/linux_mmap.c	2026-12-27 11:59:12.908306000 -0500
++++ b/sys/compat/linux/linux_mmap.c	2026-12-27 11:59:12.931960000 -0500
+@@ -70,6 +70,40 @@
+ 	return (0);
+ }
+ 
++/*
++ * Does [addr, addr + len) overlap any mapping of the calling process?
++ * Called by linux_mmap_common() only after a MAP_FIXED_NOREPLACE mmap
++ * failed, to tell "range already in use" (Linux: EEXIST) from any other
++ * error. It only reads the map, so a race with another thread can at worst
++ * change which errno that thread's failed mmap reports.
++ */
++static bool
++linux_mmap_range_busy(struct thread *td, uintptr_t addr, size_t len)
++{
++	vm_map_t map;		/* this process's address space */
++	vm_map_entry_t entry;	/* entry at or just before addr */
++	vm_offset_t start, end;	/* page-rounded range asked for */
++	bool busy;
++
++	/* Round the request out to whole pages, as mmap itself does. */
++	start = trunc_page(addr);
++	end = round_page(addr + len);
++	/* A zero-length or wrapping range cannot be "busy". */
++	if (end <= start)
++		return (false);
++	map = &td->td_proc->p_vmspace->vm_map;
++	/* Shared lock: we only look, nothing is changed. */
++	vm_map_lock_read(map);
++	if (vm_map_lookup_entry(map, start, &entry))
++		/* start lies inside an existing mapping. */
++		busy = true;
++	else
++		/* Otherwise busy if the next mapping begins before end. */
++		busy = vm_map_entry_succ(entry)->start < end;
++	vm_map_unlock_read(map);
++	return (busy);
++}
++
+ int
+ linux_mmap_common(struct thread *td, uintptr_t addr, size_t len, int prot,
+     int flags, int fd, off_t pos)
+@@ -98,6 +132,16 @@
+ 		bsd_flags |= MAP_PRIVATE;
+ 	if (flags & LINUX_MAP_FIXED)
+ 		bsd_flags |= MAP_FIXED;
++	/*
++	 * MAP_FIXED_NOREPLACE: place the mapping exactly at addr (MAP_FIXED)
++	 * and refuse if any part of that range is in use (MAP_EXCL), instead
++	 * of the old behaviour of treating it as a hint. Without this, Wine's
++	 * 32-bit reserve_area() (dlls/ntdll/unix/virtual.c) got its address
++	 * space reservations placed elsewhere and used up all free memory, so
++	 * Valve's Linux Proton could not even start wineserver (Hearth PLAN 114).
++	 */
++	if (flags & LINUX_MAP_FIXED_NOREPLACE)
++		bsd_flags |= MAP_FIXED | MAP_EXCL;
+ 	if (flags & LINUX_MAP_ANON) {
+ 		/* Enforce pos to be on page boundary, then ignore. */
+ 		if ((pos & PAGE_MASK) != 0)
+@@ -216,6 +260,15 @@
+ 	}
+ 
+ 	error = kern_mmap(td, &mr);
++	/*
++	 * Linux reports a MAP_FIXED_NOREPLACE clash as EEXIST; FreeBSD's
++	 * MAP_EXCL reports it as ENOMEM (KERN_NO_SPACE) or EINVAL. Callers such
++	 * as glibc and Wine test for EEXIST, so translate it, but only when the
++	 * range really overlaps an existing mapping (other errors pass as is).
++	 */
++	if (error != 0 && (flags & LINUX_MAP_FIXED_NOREPLACE) != 0 &&
++	    linux_mmap_range_busy(td, addr, len))
++		error = EEXIST;
+ out:
+ 	LINUX_CTR2(mmap2, "return: %d (%p)", error, td->td_retval[0]);
+ 
+diff -ruN a/sys/compat/linux/linux_mmap.h b/sys/compat/linux/linux_mmap.h
+--- a/sys/compat/linux/linux_mmap.h	2026-12-27 11:59:12.911244000 -0500
++++ b/sys/compat/linux/linux_mmap.h	2026-12-27 11:59:12.931819000 -0500
+@@ -39,6 +39,13 @@
+ #define	LINUX_MAP_ANON		0x0020
+ #define	LINUX_MAP_32BIT		0x0040
+ #define	LINUX_MAP_GROWSDOWN	0x0100
++/*
++ * Linux 4.17+: map exactly at the given address like MAP_FIXED, but fail
++ * with EEXIST instead of replacing a mapping that is already there.
++ * Read by linux_mmap_common() (linux_mmap.c), which turns it into
++ * FreeBSD's MAP_FIXED | MAP_EXCL.
++ */
++#define	LINUX_MAP_FIXED_NOREPLACE	0x100000
+ 
+ #define	LINUX_PROT_GROWSDOWN	0x01000000
+ #define	LINUX_PROT_GROWSUP	0x02000000

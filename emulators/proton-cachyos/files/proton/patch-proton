@@ -1,6 +1,6 @@
 --- proton.orig
 +++ proton
-@@ -50,6 +50,69 @@
+@@ -50,7 +50,70 @@
  
  PFX="Proton: "
  ld_path_var = "LD_LIBRARY_PATH"
@@ -15,7 +15,7 @@
 +        ctypes.CDLL(None).procctl(0, os.getpid(), 2, None)
 +    except Exception:
 +        pass
-+
+ 
 +    # Hybrid laptops (Intel/AMD iGPU + NVIDIA): the Vulkan loader lists every
 +    # GPU and vkd3d-proton/DXVK may pick the iGPU (Silent Hill f hung in Mesa
 +    # anv's vkBeginCommandBuffer, no window).  When nvidia.ko is loaded, show
@@ -67,9 +67,10 @@
 +                os.environ["FOSSILIZE_DUMP_PATH_READ_ONLY"] = ";".join(os.path.join(_foz_dir, f) for f in _foz_old)
 +        except OSError:
 +            pass
- 
++
  def file_exists(s, *, follow_symlinks):
      if follow_symlinks:
+         #'exists' returns False on broken symlinks
 @@ -418,6 +481,9 @@
  #
  # On failure, returns None
@@ -80,21 +81,7 @@
      try:
          libdl = CDLL("libdl.so.2")
      except (OSError):
-@@ -1584,12 +1650,7 @@
-                 "1233570", #Mirror's Edge Catalyst
-                 "292030", #The Witcher 3: Wild Hunt - Remastered
-                 ]:
--            try:
--                with open('/proc/modules') as f:
--                    drivers = set([line.partition(' ')[0] for line in f.read().splitlines()])
--                    if not drivers.intersection({'nvidia', 'nouveau', 'nova'}):
--                        ret.add("disablenvapi")
--            except OSError:
-+            if not utilities.is_driver_loaded({'nvidia', 'nouveau', 'nova'}):
-                 ret.add("disablenvapi")
- 
- 
-@@ -1815,7 +1876,11 @@
+@@ -1808,7 +1874,11 @@
              dllpaths.append(os.environ["WINEDLLPATH"])
          self.env["WINEDLLPATH"] = ':'.join(dllpaths)
  
@@ -107,7 +94,7 @@
          self.env["WINE_GST_REGISTRY_DIR"] = g_compatdata.path("gstreamer-1.0/")
  
          if "STEAM_COMPAT_MEDIA_PATH" in os.environ:
-@@ -2021,7 +2086,8 @@
+@@ -2014,7 +2084,8 @@
          #Custom options
          self.check_environment("PROTON_USE_WOW64", "wow64")
          # Enable wine-nvml by default on Nvidia (experimental)
@@ -117,7 +104,29 @@
              self.compat_config.add("nvml")
          self.check_environment("PROTON_NVIDIA_LIBS", "nvidialibs")
          self.check_environment("PROTON_NVIDIA_LIBS_NO_32BIT", "nvidialibsno32")
-@@ -2526,7 +2592,7 @@
+@@ -2415,16 +2486,12 @@
+             self.remote_debug_cmd = None
+ 
+         if ("disablenvapi" not in self.compat_config) and ("forcenvapi" not in self.compat_config):
+-            try:
+-                with open('/proc/modules') as f:
+-                    drivers = set([line.partition(' ')[0] for line in f.read().splitlines()])
+-                    if not drivers.intersection({'nvidia', 'nouveau', 'nova'}):
+-                        if self.log_file is not None:
+-                            self.log_file.write("No NV driver found, disabling nvapi\n")
+-                        self.compat_config.add("disablenvapi")
+-            except:
++            # FreeBSD has no /proc/modules: utilities.is_driver_loaded() asks
++            # kldstat there (and reads /proc/modules on Linux)
++            if not utilities.is_driver_loaded({'nvidia', 'nouveau', 'nova'}):
+                 if self.log_file is not None:
+-                    self.log_file.write("Error: unable to check /proc/modules for NV driver presence\n")
++                    self.log_file.write("No NV driver found, disabling nvapi\n")
++                self.compat_config.add("disablenvapi")
+             if self.log_file is not None:
+                 self.log_file.flush()
+ 
+@@ -2548,7 +2615,7 @@
              if len(sys.argv) >= 3 and sys.argv[2].startswith('/'):
                  log(sys.argv[2])
                  log("Executable is a unix path, launching with 'umu.exe'.")
@@ -126,10 +135,10 @@
                      #run with winepreloader directly to avoid restart through start.exe
                      self.env["WINELOADERNOEXEC"] = "1"
                      argv = [g_proton.lib_dir + "/wine/x86_64-unix/wine-preloader", g_proton.lib_dir + "/wine/x86_64-unix/wine", "c:\\windows\\system32\\umu.exe"]
-@@ -2538,7 +2604,7 @@
+@@ -2560,7 +2627,7 @@
          else:
              if "UMU_ID" in os.environ:
-                 append_to_env_str(self.env, "WINEDLLOVERRIDES", "lsteamclient=d", ";")
+                 prepend_to_env_str(self.env, "WINEDLLOVERRIDES", "lsteamclient=d", ";")
 -            if g_proton.host_pe_arch == "x86_64-windows":
 +            if g_proton.host_pe_arch == "x86_64-windows" and file_exists(g_proton.lib_dir + "/wine/x86_64-unix/wine-preloader", follow_symlinks=True):
                  #run with winepreloader directly to avoid restart through start.exe

@@ -1,0 +1,410 @@
+--- a/sys/compat/linux/linux_ptrace.c
++++ b/sys/compat/linux/linux_ptrace.c
+@@ -31,7 +31,9 @@
+ 
+ #include <sys/param.h>
+ #include <sys/lock.h>
++#include <sys/mutex.h>	/* PROC_UNLOCK in linux_ptrace_getsiginfo */
+ #include <sys/proc.h>
++#include <sys/procctl.h>		/* PROC_TRACE_CTL (PLAN 127) */
+ #include <sys/ptrace.h>
+ #include <sys/sx.h>
+ #include <sys/syscallsubr.h>
+@@ -65,6 +67,7 @@
+ #define	LINUX_PTRACE_GETEVENTMSG	0x4201
+ #define	LINUX_PTRACE_GETSIGINFO		0x4202
+ #define	LINUX_PTRACE_GETREGSET		0x4204
++#define	LINUX_PTRACE_SETREGSET		0x4205	/* Hearth PLAN 121 */
+ #define	LINUX_PTRACE_SEIZE		0x4206
+ #define	LINUX_PTRACE_GET_SYSCALL_INFO	0x420e
+ 
+@@ -169,6 +172,38 @@
+ 	td->td_retval[0] = error;
+ 
+ 	return (error);
++}
++
++/*
++ * Linux PTRACE_CONT / PTRACE_SINGLESTEP resume WITHOUT syscall stops
++ * (Hearth PLAN 119).
++ *
++ * On Linux every resume request chooses on its own whether the tracee stops
++ * at the next syscall: PTRACE_SYSCALL does, PTRACE_CONT does not. FreeBSD's
++ * PT_SYSCALL instead sets a sticky flag (p_ptevents |= PTRACE_SYSCALL) that
++ * PT_CONTINUE leaves on, so after PTRACE_SYSCALL then PTRACE_CONT a Linux
++ * tracer still gets a syscall stop for the very next syscall, where Linux
++ * would only report the next real event (exec, signal, exit). Easy
++ * Anti-Cheat's anti-debug check steps its child with PTRACE_SYSCALL, then
++ * PTRACE_CONTs it and expects the exec event; the extra stop made it kill
++ * the child and fail with 210 "Unexpected error (#1)".
++ *
++ * Clear the syscall-stop bits of the tracee's event mask before resuming.
++ * Exec/fork/LWP events (PTRACE_SETOPTIONS) are kept.
++ */
++static int
++linux_ptrace_clear_syscall_stops(struct thread *td, pid_t pid)
++{
++	int error, mask;
++
++	/* read the tracee's current FreeBSD event mask */
++	error = kern_ptrace(td, PT_GET_EVENT_MASK, pid, &mask, sizeof(mask));
++	if (error != 0)
++		return (error);
++	if ((mask & PTRACE_SYSCALL) == 0)
++		return (0);		/* no syscall stops armed: nothing to do */
++	mask &= ~PTRACE_SYSCALL;	/* drop entry + exit stops only */
++	return (kern_ptrace(td, PT_SET_EVENT_MASK, pid, &mask, sizeof(mask)));
+ }
+ 
+ static int
+@@ -247,9 +282,50 @@
+ 	}
+ 
+ 	if ((lwpinfo.pl_flags & PL_FLAG_SI) == 0) {
+-		error = EINVAL;
+-		linux_msg(td, "no PL_FLAG_SI, returning %d", error);
+-		return (error);
++		/*
++		 * Hearth PLAN 120: FreeBSD keeps no siginfo for exec and syscall
++		 * stops, but Linux has one for them (kernel/ptrace.c
++		 * ptrace_do_notify): si_signo SIGTRAP, si_code = the same
++		 * "SIGTRAP | event << 8" or "SIGTRAP | 0x80" value wait() reports,
++		 * si_pid/si_uid of the tracee. Easy Anti-Cheat's anti-debug check
++		 * calls PTRACE_GETSIGINFO at the exec stop; EINVAL here made it
++		 * kill its helper and fail with 210 "Unexpected error (#1)".
++		 * Build that siginfo; other stops without siginfo stay EINVAL.
++		 */
++		struct linux_pemuldata *pem;
++		struct proc *tp;
++		int code;
++
++		if ((lwpinfo.pl_flags &
++		    (PL_FLAG_EXEC | PL_FLAG_SCE | PL_FLAG_SCX)) == 0) {
++			error = EINVAL;
++			linux_msg(td, "no PL_FLAG_SI, returning %d", error);
++			return (error);
++		}
++		/* si_code: same encoding as linux_ptrace_status() above */
++		if (lwpinfo.pl_flags & PL_FLAG_EXEC)
++			code = LINUX_SIGTRAP | LINUX_PTRACE_EVENT_EXEC << 8;
++		else {
++			pem = pem_find(td->td_proc);	/* tracer's options */
++			code = LINUX_SIGTRAP;
++			if (pem != NULL) {
++				LINUX_PEM_SLOCK(pem);
++				if (pem->ptrace_flags &
++				    LINUX_PTRACE_O_TRACESYSGOOD)
++					code |= 0x80;	/* syscall-stop marker */
++				LINUX_PEM_SUNLOCK(pem);
++			}
++		}
++		memset(&l_siginfo, 0, sizeof(l_siginfo));
++		l_siginfo.lsi_signo = LINUX_SIGTRAP;	/* always SIGTRAP */
++		l_siginfo.lsi_code = code;
++		l_siginfo.lsi_pid = pid;		/* the tracee itself */
++		tp = pfind(pid);			/* locked on success */
++		if (tp != NULL) {
++			l_siginfo.lsi_uid = tp->p_ucred->cr_ruid; /* tracee uid */
++			PROC_UNLOCK(tp);
++		}
++		return (copyout(&l_siginfo, (void *)data, sizeof(l_siginfo)));
+ 	}
+ 
+ 	sig = bsd_to_linux_signal(lwpinfo.pl_siginfo.si_signo);
+@@ -279,7 +355,37 @@
+ 	return (error);
+ }
+ 
++/*
++ * Linux -> FreeBSD registers for SETREGS / SETREGSET (Hearth PLAN 122).
++ *
++ * linux_to_bsd_regset() puts orig_rax into r_rax (that is right at a
++ * syscall-entry stop, where Linux runs the syscall named by orig_rax), but
++ * at every other stop Linux uses rax itself. A tracer that sets rax (e.g.
++ * to make its tracee run a syscall after a breakpoint, as Easy Anti-Cheat's
++ * anti-debug check does) lost that value. Use rax unless the tracee is
++ * stopped at a syscall entry.
++ */
+ static int
++linux_ptrace_to_bsd_regs(struct thread *td, pid_t pid, struct reg *b_reg,
++    const struct linux_pt_regset *l_regset)
++{
++#ifdef __amd64__
++	struct ptrace_lwpinfo lwpinfo;
++	int error;
++#endif
++
++	linux_to_bsd_regset(b_reg, l_regset);
++#ifdef __amd64__			/* rax/orig_rax are x86-64 names */
++	error = kern_ptrace(td, PT_LWPINFO, pid, &lwpinfo, sizeof(lwpinfo));
++	if (error != 0)
++		return (error);
++	if ((lwpinfo.pl_flags & PL_FLAG_SCE) == 0)
++		b_reg->r_rax = l_regset->rax;	/* not a syscall entry */
++#endif
++	return (0);
++}
++
++static int
+ linux_ptrace_setregs(struct thread *td, pid_t pid, void *data)
+ {
+ 	struct reg b_reg;
+@@ -289,7 +395,13 @@
+ 	error = copyin(data, &l_regset, sizeof(l_regset));
+ 	if (error != 0)
+ 		return (error);
+-	linux_to_bsd_regset(&b_reg, &l_regset);
++	/* PT_GETREGS first: fields Linux does not carry keep their values */
++	error = kern_ptrace(td, PT_GETREGS, pid, &b_reg, 0);
++	if (error != 0)
++		return (error);
++	error = linux_ptrace_to_bsd_regs(td, pid, &b_reg, &l_regset);
++	if (error != 0)
++		return (error);
+ 	error = kern_ptrace(td, PT_SETREGS, pid, &b_reg, 0);
+ 	return (error);
+ }
+@@ -333,9 +445,77 @@
+ 	}
+ 
+ 	return (error);
++}
++
++#ifdef __amd64__
++/*
++ * Linux x86-64 floating-point registers (Hearth PLAN 122).
++ *
++ * Linux's struct user_fpregs_struct (PTRACE_GETFPREGS, and regset
++ * NT_PRFPREG) is the 512-byte FXSAVE image; FreeBSD's amd64 struct fpreg
++ * (PT_GETFPREGS) is the same 512-byte FXSAVE image, so the data is passed
++ * through unchanged. The Linuxulator had neither, and Easy Anti-Cheat's
++ * anti-debug check reads its child's FP registers with GETREGSET NT_PRFPREG:
++ * EINVAL made it kill the child and fail with 210 "Unexpected error (#1)".
++ */
++CTASSERT(sizeof(struct fpreg) == 512);	/* = Linux user_fpregs_struct */
++
++/* Copy the tracee's FP registers to Linux user memory, at most len bytes. */
++static int
++linux_ptrace_getfpregs_to(struct thread *td, pid_t pid, void *uaddr,
++    size_t len)
++{
++	struct fpreg b_fpreg;
++	int error;
++
++	error = kern_ptrace(td, PT_GETFPREGS, pid, &b_fpreg, 0);
++	if (error != 0)
++		return (error);
++	return (copyout(&b_fpreg, uaddr, MIN(len, sizeof(b_fpreg))));
++}
++
++/* Set the tracee's FP registers from len bytes of Linux user memory; a
++ * short buffer replaces only the leading bytes (as Linux regsets do). */
++static int
++linux_ptrace_setfpregs_from(struct thread *td, pid_t pid, const void *uaddr,
++    size_t len)
++{
++	struct fpreg b_fpreg;
++	int error;
++
++	error = kern_ptrace(td, PT_GETFPREGS, pid, &b_fpreg, 0);
++	if (error != 0)
++		return (error);
++	error = copyin(uaddr, &b_fpreg, MIN(len, sizeof(b_fpreg)));
++	if (error != 0)
++		return (error);
++	return (kern_ptrace(td, PT_SETFPREGS, pid, &b_fpreg, 0));
+ }
+ 
++/* GETREGSET / SETREGSET NT_PRFPREG: same data through an iovec. */
+ static int
++linux_ptrace_regset_prfpreg(struct thread *td, pid_t pid, l_ulong data,
++    bool set)
++{
++	struct iovec iov;
++	size_t len;
++	int error;
++
++	error = copyin((const void *)data, &iov, sizeof(iov));
++	if (error != 0)
++		return (error);
++	len = MIN(iov.iov_len, sizeof(struct fpreg));
++	error = set ?
++	    linux_ptrace_setfpregs_from(td, pid, iov.iov_base, len) :
++	    linux_ptrace_getfpregs_to(td, pid, iov.iov_base, len);
++	if (error != 0)
++		return (error);
++	iov.iov_len = len;			/* bytes used, as on Linux */
++	return (copyout(&iov, (void *)data, sizeof(iov)));
++}
++#endif /* __amd64__ */
++
++static int
+ linux_ptrace_getregset(struct thread *td, pid_t pid, l_ulong addr, l_ulong data)
+ {
+ 
+@@ -343,15 +523,95 @@
+ 	case LINUX_NT_PRSTATUS:
+ 		return (linux_ptrace_getregset_prstatus(td, pid, data));
+ 	case LINUX_NT_PRFPREG:
++#ifdef __amd64__
++		return (linux_ptrace_regset_prfpreg(td, pid, data, false));
++#else
+ 		linux_msg(td, "PTRAGE_GETREGSET NT_PRFPREG not implemented; "
+ 		    "returning EINVAL");
+ 		return (EINVAL);
++#endif
+ 	case LINUX_NT_X86_XSTATE:
+ 		linux_msg(td, "PTRAGE_GETREGSET NT_X86_XSTATE not implemented; "
+ 		    "returning EINVAL");
+ 		return (EINVAL);
+ 	default:
+ 		linux_msg(td, "PTRACE_GETREGSET request %#lx not implemented; "
++		    "returning EINVAL", addr);
++		return (EINVAL);
++	}
++}
++
++/*
++ * Linux PTRACE_SETREGSET with NT_PRSTATUS: set the tracee's general
++ * registers from a user_regs_struct passed through an iovec (Hearth PLAN 121).
++ *
++ * The Linuxulator had only GETREGSET, so SETREGSET returned EINVAL. Easy
++ * Anti-Cheat's anti-debug check plants an int3 at its child's entry point,
++ * lets it run into it, then uses SETREGSET to move %rip back before
++ * removing the breakpoint; the EINVAL made it kill the child and fail with
++ * 210 "Unexpected error (#1)".
++ *
++ * Linux accepts a short iovec and only replaces that many leading bytes of
++ * the register block, so start from the current registers, overlay what the
++ * caller sent, then write the whole set back (same conversion helpers as
++ * PTRACE_SETREGS). iov_len is set to the number of bytes used, as on Linux.
++ */
++static int
++linux_ptrace_setregset_prstatus(struct thread *td, pid_t pid, l_ulong data)
++{
++	struct reg b_reg;
++	struct linux_pt_regset l_regset;
++	struct iovec iov;
++	size_t len;
++	int error;
++
++	/* the iovec says where the new registers are and how many bytes */
++	error = copyin((const void *)data, &iov, sizeof(iov));
++	if (error != 0)
++		return (error);
++
++	/* current registers first, so a short iovec keeps the rest */
++	error = kern_ptrace(td, PT_GETREGS, pid, &b_reg, 0);
++	if (error != 0)
++		return (error);
++	bsd_to_linux_regset(&b_reg, &l_regset);
++	error = linux_ptrace_getregs_machdep(td, pid, &l_regset);
++	if (error != 0)
++		return (error);
++
++	/* overlay the caller's bytes (at most one user_regs_struct) */
++	len = MIN(iov.iov_len, sizeof(l_regset));
++	error = copyin(iov.iov_base, &l_regset, len);
++	if (error != 0)
++		return (error);
++
++	/* back to FreeBSD's struct reg (rax rule above) and into the tracee */
++	error = linux_ptrace_to_bsd_regs(td, pid, &b_reg, &l_regset);
++	if (error != 0)
++		return (error);
++	error = kern_ptrace(td, PT_SETREGS, pid, &b_reg, 0);
++	if (error != 0)
++		return (error);
++
++	/* report how much was used, as Linux does */
++	iov.iov_len = len;
++	return (copyout(&iov, (void *)data, sizeof(iov)));
++}
++
++/* Linux PTRACE_SETREGSET: only NT_PRSTATUS (general registers) so far. */
++static int
++linux_ptrace_setregset(struct thread *td, pid_t pid, l_ulong addr, l_ulong data)
++{
++
++	switch (addr) {
++	case LINUX_NT_PRSTATUS:
++		return (linux_ptrace_setregset_prstatus(td, pid, data));
++#ifdef __amd64__
++	case LINUX_NT_PRFPREG:		/* PLAN 122 */
++		return (linux_ptrace_regset_prfpreg(td, pid, data, true));
++#endif
++	default:
++		linux_msg(td, "PTRACE_SETREGSET request %#lx not implemented; "
+ 		    "returning EINVAL", addr);
+ 		return (EINVAL);
+ 	}
+@@ -455,6 +715,27 @@
+ 
+ 	switch (uap->req) {
+ 	case LINUX_PTRACE_TRACEME:
++		/*
++		 * Hearth PLAN 127: prctl(PR_SET_DUMPABLE, 0) is mapped to
++		 * procctl(PROC_TRACE_CTL) "disable" (P2_NOTRACE), and then
++		 * p_candebug() refuses every ptrace request, even from the
++		 * tracer this process asked for with TRACEME: the parent's first
++		 * PTRACE_SETOPTIONS failed with EPERM.  On Linux dumpable 0
++		 * never blocks a TRACEME tracer.  Easy Anti-Cheat's anti-debug
++		 * helper does exactly prctl(PR_SET_DUMPABLE, 0) then TRACEME:
++		 * EAC 210 "Unexpected error (#1)" (it passed only under ktrace,
++		 * because PROC_TRACE_CTL refuses with EBUSY while ktraced).
++		 * So a process that asks to be traced lifts its own "no trace"
++		 * flag first.  Only itself can do this (PROC_TRACE_CTL_ENABLE
++		 * is self-only), and only for the tracer it is choosing now.
++		 */
++		if ((td->td_proc->p_flag2 & P2_NOTRACE) != 0) {	/* dumpable 0 */
++			int enable = PROC_TRACE_CTL_ENABLE;	/* allow tracing again */
++
++			/* Errors fall through: PT_TRACE_ME reports the real one. */
++			(void)kern_procctl(td, P_PID, td->td_proc->p_pid,
++			    PROC_TRACE_CTL, &enable);
++		}
+ 		error = kern_ptrace(td, PT_TRACE_ME, 0, 0, 0);
+ 		break;
+ 	case LINUX_PTRACE_PEEKTEXT:
+@@ -489,6 +770,10 @@
+ 		error = map_signum(uap->data, &sig);
+ 		if (error != 0)
+ 			break;
++		/* Linux PTRACE_CONT: no syscall stops (PLAN 119) */
++		error = linux_ptrace_clear_syscall_stops(td, pid);
++		if (error != 0)
++			break;
+ 		error = kern_ptrace(td, PT_CONTINUE, pid, (void *)1, sig);
+ 		break;
+ 	case LINUX_PTRACE_KILL:
+@@ -498,6 +783,10 @@
+ 		error = map_signum(uap->data, &sig);
+ 		if (error != 0)
+ 			break;
++		/* Linux PTRACE_SINGLESTEP: no syscall stops either */
++		error = linux_ptrace_clear_syscall_stops(td, pid);
++		if (error != 0)
++			break;
+ 		error = kern_ptrace(td, PT_STEP, pid, (void *)1, sig);
+ 		break;
+ 	case LINUX_PTRACE_GETREGS:
+@@ -533,6 +822,19 @@
+ 	case LINUX_PTRACE_GETREGSET:
+ 		error = linux_ptrace_getregset(td, pid, uap->addr, uap->data);
+ 		break;
++#ifdef __amd64__
++	case LINUX_PTRACE_GETFPREGS:	/* PLAN 122: 512-byte FXSAVE image */
++		error = linux_ptrace_getfpregs_to(td, pid, (void *)uap->data,
++		    sizeof(struct fpreg));
++		break;
++	case LINUX_PTRACE_SETFPREGS:
++		error = linux_ptrace_setfpregs_from(td, pid,
++		    (const void *)uap->data, sizeof(struct fpreg));
++		break;
++#endif
++	case LINUX_PTRACE_SETREGSET:	/* PLAN 121 */
++		error = linux_ptrace_setregset(td, pid, uap->addr, uap->data);
++		break;
+ 	case LINUX_PTRACE_SEIZE:
+ 		error = linux_ptrace_seize(td, pid, uap->addr, uap->data);
+ 		break;

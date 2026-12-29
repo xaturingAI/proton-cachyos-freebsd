@@ -1,6 +1,6 @@
 PORTNAME=	proton-cachyos
 DISTVERSION=	11.0.${CACHYOS_DATE}
-PORTREVISION=	9
+PORTREVISION=	66
 CATEGORIES=	emulators
 
 MAINTAINER=	180729034+xaturingAI@users.noreply.github.com
@@ -15,7 +15,7 @@ ONLY_FOR_ARCHS=	amd64
 
 # Pinned upstream: proton-cachyos release (Windows-side parts, launcher)
 # and the matching wine-cachyos tag (built natively here).
-CACHYOS_DATE=	20261015
+CACHYOS_DATE=	20261204
 CACHYOS_REL=	cachyos-11.0-${CACHYOS_DATE}-slr
 WINE_TAG=	cachyos-11.0-${CACHYOS_DATE}-proton
 RELEASE_NAME=	proton-cachyos-11.0-${CACHYOS_DATE}-slr-x86_64
@@ -27,6 +27,7 @@ USE_GITHUB=	nodefault
 GH_TUPLE=	CachyOS:wine-cachyos:${WINE_TAG}:wine
 
 BUILD_DEPENDS=	${LOCALBASE}/bin/flex:textproc/flex \
+		patchelf:sysutils/patchelf \
 		${LOCALBASE}/ffmpeg4/include/libavformat/avformat.h:multimedia/ffmpeg4 \
 		${LOCALBASE}/include/linux/input.h:devel/evdev-proto
 
@@ -131,6 +132,10 @@ CONFIGURE_ENV=	CPPBIN="false" CPPFLAGS="" FLEX="${LOCALBASE}/bin/flex" \
 # ntsync: always compiled in (files/patch-*ntsync__tmp.h); used at run
 # time only when the kmod/ntsync kernel module provides /dev/ntsync.
 CFLAGS+=	-D__NR_futex="-1" -Werror=implicit-function-declaration -Wno-int-conversion
+# GNU hash tables in Wine's unix libraries and loader, as Linux builds have:
+# EAC's Linux module looks up exported symbols itself (GNU hash only, like
+# glibc-era code), and the port's linker wrote only DT_HASH (PLAN 77).
+LDFLAGS+=	-Wl,--hash-style=both
 CFLAGS_i386+=	-mpreferred-stack-boundary=4 -mstackrealign
 PIE_UNSAFE=	yes
 
@@ -153,6 +158,12 @@ post-patch:
 	@${ECHO_MSG} "===>  Applying FreeBSD launcher patch ${p}"
 	@cd ${RELSRC} && ${PATCH} -s -p0 < ${FILESDIR}/proton/patch-${p}
 .endfor
+	@${ECHO_MSG} "===>  Applying GE-Proton patches (files/ge/README.md)"
+	@# -V none: no .orig backups.  FreeBSD patch saves one by default, and a GE
+	@# patch applied with fuzz overwrote our pristine .orig files, so
+	@# `make makepatch` then baked GE hunks into our patches (PLAN 93).
+	@cd ${WRKSRC} && for p in ${FILESDIR}/ge/[0-9]*.patch; do \
+		${PATCH} -s -p1 -N -V none < $$p || { ${ECHO_MSG} "GE patch failed: $$p"; exit 1; }; done
 
 pre-configure:
 	cd ${WRKSRC} && ${SETENV} ${MAKE_ENV} ${PYTHON_CMD} \
@@ -169,12 +180,29 @@ pre-build:
 post-build:
 	@${MKDIR} ${WRKDIR}/eac-glibc
 	${CC} ${CFLAGS} -fPIC -shared -fvisibility=hidden -Wl,--hash-style=both \
+		-Wl,--version-script=${FILESDIR}/eac-libc.map \
 		-o ${WRKDIR}/eac-glibc/libc.so.6 ${FILESDIR}/eac-libc.c
 	${CC} ${CFLAGS} -fPIC -shared -Wl,--hash-style=both \
 		-Wl,--version-script=${FILESDIR}/eac-netfix.map \
 		-o ${WRKDIR}/eac-glibc/libeac-netfix.so ${FILESDIR}/eac-netfix.c
+# Private dynamic linker for the wine loader (Hearth rtld/, PLAN 78):
+# FreeBSD's rtld giving Wine's objects glibc-style .dynamic pointers before
+# r_debug_state reports them (EAC's Linux module reads them from its hook).
+# Built from FREEBSD_SRC (a git checkout of the running release); without
+# it the loader keeps /libexec/ld-elf.so.1.
+	@if env FREEBSD_SRC=${FREEBSD_SRC:U${HOME}/src/freebsd-src} RTLD_WORK=${WRKDIR}/rtld-build \
+	    ${SH} ${.CURDIR}/../../rtld/build.sh ${WRKDIR}/ld-elf.so.1; then :; else \
+		${ECHO_MSG} "===> private rtld not built (see the messages above; FREEBSD_SRC=${FREEBSD_SRC:U${HOME}/src/freebsd-src}): wine uses /libexec/ld-elf.so.1"; \
+		${RM} -f ${WRKDIR}/ld-elf.so.1; fi
 
 post-install:
+	@if [ -f ${WRKDIR}/ld-elf.so.1 ]; then \
+		${MKDIR} ${STAGEDIR}${TOOLDIR}/files/libexec; \
+		${INSTALL_PROGRAM} ${WRKDIR}/ld-elf.so.1 ${STAGEDIR}${TOOLDIR}/files/libexec/ld-elf.so.1; \
+		for f in bin/wine lib/wine/x86_64-unix/wine; do \
+			patchelf --set-interpreter ${TOOLDIR}/files/libexec/ld-elf.so.1 \
+			    ${STAGEDIR}${TOOLDIR}/files/$$f; done; \
+		${ECHO_MSG} "===> wine loaders use the private rtld ${TOOLDIR}/files/libexec/ld-elf.so.1"; fi
 	${ELFCTL} -e +noaslr ${STAGEDIR}${TOOLDIR}/files/bin/wine
 	${RM} -r ${STAGEDIR}${TOOLDIR}/files/include ${STAGEDIR}${PREFIX}/share/man \
 		${STAGEDIR}${TOOLDIR}/files/share/applications

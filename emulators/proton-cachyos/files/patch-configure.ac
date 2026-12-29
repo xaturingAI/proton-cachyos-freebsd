@@ -2,7 +2,7 @@ The intention of this patch is to keep FreeBSD shared libs out of the first 4 Gi
 In aslr-mode the system does that implicitly (probably because that benefits randomization).
 The downside is that we fix the entry main address in the aslr-mode as well, making it entirely predictable, which is against the spirit of aslr.
 
---- configure.ac.orig	2026-10-20 11:07:14 UTC
+--- configure.ac.orig	2026-12-13 22:41:15 UTC
 +++ configure.ac
 @@ -1063,6 +1063,19 @@ case $host_os in
              ;;
@@ -24,3 +24,37 @@ The downside is that we fix the entry main address in the aslr-mode as well, mak
        *)
          case $HOST_ARCH in
            i386|arm)
+@@ -2825,6 +2838,8 @@ WINE_CONFIG_MAKEFILE(dlls/dxgi/tests)
+ WINE_CONFIG_MAKEFILE(dlls/dxdiagn/tests)
+ WINE_CONFIG_MAKEFILE(dlls/dxgi)
+ WINE_CONFIG_MAKEFILE(dlls/dxgi/tests)
++WINE_CONFIG_MAKEFILE(dlls/dxgkrnl.sys)
++WINE_CONFIG_MAKEFILE(dlls/dxgmms1.sys)
+ WINE_CONFIG_MAKEFILE(dlls/dxtrans)
+ WINE_CONFIG_MAKEFILE(dlls/dxva2)
+ WINE_CONFIG_MAKEFILE(dlls/dxva2/tests)
+@@ -3396,6 +3411,7 @@ WINE_CONFIG_MAKEFILE(dlls/wimgapi)
+ WINE_CONFIG_MAKEFILE(dlls/wiaservc)
+ WINE_CONFIG_MAKEFILE(dlls/wiaservc/tests)
+ WINE_CONFIG_MAKEFILE(dlls/wimgapi)
++WINE_CONFIG_MAKEFILE(dlls/win32k.sys)
+ WINE_CONFIG_MAKEFILE(dlls/win32s16.dll16)
+ WINE_CONFIG_MAKEFILE(dlls/win32u)
+ WINE_CONFIG_MAKEFILE(dlls/win32u/tests)
+@@ -3410,6 +3426,8 @@ WINE_CONFIG_MAKEFILE(dlls/windows.devices.enumeration/
+ WINE_CONFIG_MAKEFILE(dlls/windows.devices.bluetooth/tests)
+ WINE_CONFIG_MAKEFILE(dlls/windows.devices.enumeration)
+ WINE_CONFIG_MAKEFILE(dlls/windows.devices.enumeration/tests)
++WINE_CONFIG_MAKEFILE(dlls/windows.devices.radios)
++WINE_CONFIG_MAKEFILE(dlls/windows.devices.radios/tests)
+ WINE_CONFIG_MAKEFILE(dlls/windows.devices.usb)
+ WINE_CONFIG_MAKEFILE(dlls/windows.devices.usb/tests)
+ WINE_CONFIG_MAKEFILE(dlls/windows.gaming.input)
+@@ -3473,6 +3491,7 @@ WINE_CONFIG_MAKEFILE(dlls/winemapi)
+ WINE_CONFIG_MAKEFILE(dlls/winehid.sys)
+ WINE_CONFIG_MAKEFILE(dlls/winemac.drv)
+ WINE_CONFIG_MAKEFILE(dlls/winemapi)
++WINE_CONFIG_MAKEFILE(dlls/winemidisynth)
+ WINE_CONFIG_MAKEFILE(dlls/wineoss.drv)
+ WINE_CONFIG_MAKEFILE(dlls/winepipewire.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineps.drv)

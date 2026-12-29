@@ -1,0 +1,116 @@
+--- a/sys/amd64/linux/linux_sysvec.c
++++ b/sys/amd64/linux/linux_sysvec.c
+@@ -523,14 +523,35 @@
+ 	struct sigacts *psp;
+ 	char *sp;
+ 	struct trapframe *regs;
+-	int sig, code;
++	int sig, code __unused;	/* Hearth PLAN 125: only in CTR traces now */
+ 	int oonstack, issiginfo;
++	bool gpfault;		/* Hearth PLAN 128: a #GP sent as SIGBUS by FreeBSD */
++	bool segvcatch;		/* Hearth PLAN 128: run the SIGSEGV handler instead */
+ 
+ 	td = curthread;
+ 	p = td->td_proc;
+ 	PROC_LOCK_ASSERT(p, MA_OWNED);
+ 	sig = linux_translate_traps(ksi->ksi_signo, ksi->ksi_trapno);
+ 	psp = p->p_sigacts;
++	/*
++	 * Hearth PLAN 128: FreeBSD's trap() turns a general protection fault
++	 * (privileged or non-canonical instruction, T_PROTFLT/T_TSSFLT) into
++	 * SIGBUS/BUS_OBJERR with the fault address = rip; linux_translate_traps()
++	 * above only relabels it as SIGSEGV inside the frame.  The kernel still
++	 * picked the SIGBUS handler and will block SIGBUS, not SIGSEGV.  Linux
++	 * sends SIGSEGV to the SIGSEGV handler, blocks SIGSEGV, with si_code
++	 * SI_KERNEL and si_addr 0.  Easy Anti-Cheat's in-game module runs such
++	 * an instruction on purpose about a minute in; with FreeBSD's answer its
++	 * handler faulted again and NIGHTREIGN was killed (signal 11).
++	 * gpfault: this is that case.  segvcatch: the process catches SIGSEGV,
++	 * so its SIGSEGV handler runs (as on Linux), not the SIGBUS one.
++	 */
++	gpfault = ksi->ksi_signo == SIGBUS && sig == SIGSEGV &&
++	    (ksi->ksi_trapno == T_PROTFLT || ksi->ksi_trapno == T_TSSFLT);
++	segvcatch = ksi->ksi_signo == SIGBUS && sig == SIGSEGV &&
++	    SIGISMEMBER(psp->ps_sigcatch, SIGSEGV);
++	if (segvcatch)
++		catcher = psp->ps_sigact[_SIG_IDX(SIGSEGV)];	/* SIGSEGV's handler */
+ 	issiginfo = SIGISMEMBER(psp->ps_siginfo, sig);
+ 	code = ksi->ksi_code;
+ 	mtx_assert(&psp->ps_mtx, MA_OWNED);
+@@ -591,13 +612,20 @@
+ 	sf.sf_uc.uc_mcontext.sc_cs     = regs->tf_cs;
+ 	sf.sf_uc.uc_mcontext.sc_rflags = regs->tf_rflags;
+ 	sf.sf_uc.uc_mcontext.sc_err    = regs->tf_err;
+-	sf.sf_uc.uc_mcontext.sc_trapno = bsd_to_linux_trapcode(code);
++	sf.sf_uc.uc_mcontext.sc_trapno = bsd_to_linux_trapcode(ksi->ksi_trapno);	/* Hearth PLAN 125: the trap number, not si_code */
+ 	sf.sf_uc.uc_mcontext.sc_cr2    = (register_t)ksi->ksi_addr;
++	if (gpfault)			/* Hearth PLAN 128: a #GP has no fault address */
++		sf.sf_uc.uc_mcontext.sc_cr2 = 0;
+ 
+ 	/* Translate the signal. */
+ 	sig = bsd_to_linux_signal(sig);
+ 	/* Fill in POSIX parts. */
+ 	siginfo_to_lsiginfo(&ksi->ksi_info, &sf.sf_si, sig);
++	if (gpfault) {
++		/* Hearth PLAN 128: Linux force_sig(SIGSEGV) for a #GP. */
++		sf.sf_si.lsi_code = LINUX_SI_KERNEL;	/* "sent by the kernel" */
++		sf.sf_si.lsi_addr = 0;			/* no address, as on Linux */
++	}
+ 
+ 	/* Copy the sigframe out to the user's stack. */
+ 	if (copyout(&sf, sfp, sizeof(*sfp)) != 0) {
+@@ -626,6 +654,16 @@
+ 	set_pcb_flags(td->td_pcb, PCB_FULL_IRET);
+ 	PROC_LOCK(p);
+ 	mtx_lock(&psp->ps_mtx);
++	/*
++	 * Hearth PLAN 128: block what SIGSEGV's sigaction asks for while its
++	 * handler runs (the caller blocks SIGBUS's set afterwards).  Done after
++	 * the frame is built so sigreturn restores the unblocked mask.
++	 */
++	if (segvcatch) {
++		SIGSETOR(td->td_sigmask, psp->ps_catchmask[_SIG_IDX(SIGSEGV)]);
++		if (!SIGISMEMBER(psp->ps_signodefer, SIGSEGV))	/* no SA_NODEFER */
++			SIGADDSET(td->td_sigmask, SIGSEGV);
++	}
+ }
+ 
+ #define	LINUX_VSYSCALL_START		(-10UL << 20)
+--- a/sys/amd64/linux32/linux32_sysvec.c
++++ b/sys/amd64/linux32/linux32_sysvec.c
+@@ -152,7 +152,7 @@
+ 	struct l_rt_sigframe *fp, frame;
+ 	int oonstack;
+ 	int sig;
+-	int code;
++	int code __unused;	/* Hearth PLAN 125: only in CTR traces now */
+ 
+ 	sig = linux_translate_traps(ksi->ksi_signo, ksi->ksi_trapno);
+ 	code = ksi->ksi_code;
+@@ -214,7 +214,7 @@
+ 	frame.sf_uc.uc_mcontext.sc_ss     = regs->tf_ss;
+ 	frame.sf_uc.uc_mcontext.sc_err    = regs->tf_err;
+ 	frame.sf_uc.uc_mcontext.sc_cr2    = (u_int32_t)(uintptr_t)ksi->ksi_addr;
+-	frame.sf_uc.uc_mcontext.sc_trapno = bsd_to_linux_trapcode(code);
++	frame.sf_uc.uc_mcontext.sc_trapno = bsd_to_linux_trapcode(ksi->ksi_trapno);	/* Hearth PLAN 125: the trap number, not si_code */
+ 
+ 	if (copyout(&frame, fp, sizeof(frame)) != 0) {
+ 		/*
+@@ -262,7 +262,7 @@
+ 	struct l_sigframe *fp, frame;
+ 	l_sigset_t lmask;
+ 	int oonstack;
+-	int sig, code;
++	int sig, code __unused;	/* Hearth PLAN 125: only in CTR traces now */
+ 
+ 	sig = linux_translate_traps(ksi->ksi_signo, ksi->ksi_trapno);
+ 	code = ksi->ksi_code;
+@@ -318,7 +318,7 @@
+ 	frame.sf_sc.sc_ss     = regs->tf_ss;
+ 	frame.sf_sc.sc_err    = regs->tf_err;
+ 	frame.sf_sc.sc_cr2    = (u_int32_t)(uintptr_t)ksi->ksi_addr;
+-	frame.sf_sc.sc_trapno = bsd_to_linux_trapcode(code);
++	frame.sf_sc.sc_trapno = bsd_to_linux_trapcode(ksi->ksi_trapno);	/* Hearth PLAN 125: the trap number, not si_code */
+ 
+ 	if (copyout(&frame, fp, sizeof(frame)) != 0) {
+ 		/*

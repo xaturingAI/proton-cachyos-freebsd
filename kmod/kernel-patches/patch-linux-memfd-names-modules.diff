@@ -1,0 +1,429 @@
+--- a/sys/compat/linux/linux_file.c
++++ b/sys/compat/linux/linux_file.c
+@@ -28,12 +28,14 @@
+ 
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/capsicum.h>	/* cap_no_rights (PLAN 132) */
+ #include <sys/dirent.h>
+ #include <sys/fcntl.h>
+ #include <sys/file.h>
+ #include <sys/filedesc.h>
+ #include <sys/inotify.h>
+ #include <sys/lock.h>
++#include <sys/malloc.h>	/* M_TEMP (PLAN 132) */
+ #include <sys/mman.h>
+ #include <sys/selinfo.h>
+ #include <sys/pipe.h>
+@@ -1039,6 +1041,17 @@
+ 	if (error == 0) {
+ 		/* This seems to violate POSIX but Linux does it. */
+ 		error = fgetvp(td, uap->fd, &cap_pread_rights, &vp);
++		/*
++		 * Hearth PLAN 117: fgetvp() fails with EINVAL for files that
++		 * have no vnode (memfd / POSIX shm). The read itself already
++		 * succeeded (td_retval holds the byte count), and such a file
++		 * cannot be a directory, so return success as Linux does.
++		 * Before this, every pread() on a memfd failed with EINVAL,
++		 * which broke glibc's dlopen("/proc/self/fd/N") of a memfd
++		 * (Easy Anti-Cheat's module loader: error 206).
++		 */
++		if (error == EINVAL)
++			return (0);
+ 		if (error != 0)
+ 			return (error);
+ 		if (vp->v_type == VDIR)
+@@ -1813,7 +1826,72 @@
+ }
+ 
+ #define	LINUX_MEMFD_PREFIX	"memfd:"
++
++/*
++ * Hearth PLAN 132: memfd names.  Linux shows a memfd as
++ * "/memfd:<name> (deleted)" in /proc/<pid>/maps and in readlink of
++ * /proc/<pid>/fd/N.  kern_shm_open2() takes the name but stores nothing for
++ * an anonymous object (shm_path stays NULL: "anon"), so linprocfs and
++ * fdescfs had nothing to print ("anon_inode:[unknown]").  Easy Anti-Cheat's
++ * in-game module lists /proc/self/fd and reads /proc/self/maps to find its
++ * own memfd-loaded module.
++ *
++ * The kernel frees shm_path only for named (dictionary) objects, never for
++ * anonymous ones, so the string must live forever: names are interned (one
++ * copy per distinct name, at most LINUX_MEMFD_NAMES_MAX; past that a memfd
++ * simply stays nameless) and allocated as M_TEMP, not a type owned by this
++ * module, because the objects can outlive the module.
++ */
++#define	LINUX_MEMFD_NAMES_MAX	512		/* distinct names kept */
++static const char *linux_memfd_names[LINUX_MEMFD_NAMES_MAX]; /* interned */
++static int linux_memfd_nnames;			/* used slots */
++static struct sx linux_memfd_names_lock;	/* guards the two above */
++SX_SYSINIT(linux_memfd_names, &linux_memfd_names_lock, "linux memfd names");
+ 
++/* The interned copy of name ("memfd:<name>"), or NULL when the table is full. */
++static const char *
++linux_memfd_intern(const char *name)
++{
++	const char *found;			/* the shared copy */
++	char *copy;				/* a new copy, if needed */
++	int i;
++
++	found = NULL;
++	sx_xlock(&linux_memfd_names_lock);
++	for (i = 0; i < linux_memfd_nnames; i++)	/* already known? */
++		if (strcmp(linux_memfd_names[i], name) == 0) {
++			found = linux_memfd_names[i];
++			break;
++		}
++	if (found == NULL && linux_memfd_nnames < LINUX_MEMFD_NAMES_MAX) {
++		copy = malloc(strlen(name) + 1, M_TEMP, M_WAITOK); /* never freed */
++		strcpy(copy, name);
++		linux_memfd_names[linux_memfd_nnames++] = copy;
++		found = copy;
++	}
++	sx_xunlock(&linux_memfd_names_lock);
++	return (found);
++}
++
++/* Give the memfd just opened at fd its name (see above). */
++static void
++linux_memfd_keep_name(struct thread *td, int fd, const char *name)
++{
++	struct shmfd *shmfd;			/* the shared memory object */
++	struct file *fp;			/* the new descriptor's file */
++	const char *kept;			/* interned name */
++
++	if (fget(td, fd, &cap_no_rights, &fp) != 0)	/* closed meanwhile */
++		return;
++	if (fp->f_type == DTYPE_SHM) {
++		shmfd = fp->f_data;
++		kept = linux_memfd_intern(name);
++		if (kept != NULL && shmfd->shm_path == NULL)
++			shmfd->shm_path = kept;		/* "memfd:<name>" */
++	}
++	fdrop(fp, td);
++}
++
+ int
+ linux_memfd_create(struct thread *td, struct linux_memfd_create_args *args)
+ {
+@@ -1852,8 +1930,11 @@
+ 		oflags |= O_CLOEXEC;
+ 	if ((flags & MFD_ALLOW_SEALING) != 0)
+ 		shmflags |= SHM_ALLOW_SEALING;
+-	return (kern_shm_open2(td, SHM_ANON, oflags, 0, shmflags, NULL,
+-	    memfd_name, NULL));
++	error = kern_shm_open2(td, SHM_ANON, oflags, 0, shmflags, NULL,
++	    memfd_name, NULL);
++	if (error == 0)		/* Hearth PLAN 132: keep the name, as Linux */
++		linux_memfd_keep_name(td, td->td_retval[0], memfd_name);
++	return (error);
+ }
+ 
+ int
+--- a/sys/fs/fdescfs/fdesc_vnops.c
++++ b/sys/fs/fdescfs/fdesc_vnops.c
+@@ -47,11 +47,13 @@
+ #include <sys/mutex.h>
+ #include <sys/malloc.h>
+ #include <sys/file.h>	/* Must come after sys/malloc.h */
++#include <sys/mman.h>	/* shm_hold(), shm_ops: memfd/shm file objects */
+ #include <sys/mount.h>
+ #include <sys/namei.h>
+ #include <sys/proc.h>
+ #include <sys/stat.h>
+ #include <sys/syscallsubr.h>
++#include <sys/sysent.h>	/* SV_CURPROC_ABI(): is the caller a Linux process? */
+ #include <sys/unistd.h>
+ #include <sys/vnode.h>
+ 
+@@ -408,6 +410,67 @@
+ 
+ bad:
+ 	*vpp = NULL;
++	return (error);
++}
++
++/*
++ * Linux semantics for open("/proc/self/fd/N") on a memfd / POSIX shm
++ * descriptor (Hearth PLAN 116).
++ *
++ * Linux treats /proc/<pid>/fd/N as a "magic link": opening it creates a NEW
++ * open file description for the same object, with its own offset starting
++ * at 0. FreeBSD's fdescfs dup()s the descriptor instead, so the new fd
++ * shares the old file offset. Linux programs that write a library into a
++ * memfd and then dlopen("/proc/self/fd/N") (Easy Anti-Cheat's loader does
++ * exactly this) then read from the end of the file and fail with "file too
++ * short". Only shm objects need this: they have no vnode, so the "nodup"
++ * mount option (which reopens vnodes) cannot help them.
++ *
++ * Called from fdesc_open() for Linux processes only. On success *newfdp is
++ * a temporary descriptor holding a fresh file for the same shm object;
++ * fdesc_open() hands it to dupfdopen() with ENXIO, which moves it to the
++ * descriptor open() returns and frees the temporary slot. Returns
++ * EOPNOTSUPP when fd is not a shm object (the caller keeps the old dup
++ * behaviour), or an errno on failure.
++ */
++static int
++fdesc_open_shm_linux(struct thread *td, int fd, int mode, int *newfdp)
++{
++	struct file *fp;	/* the descriptor named by /dev/fd/N */
++	struct file *nfp;	/* the new open file we create */
++	struct shmfd *shmfd;	/* the shared memory object behind both */
++	int error;
++
++	/* Look up fd N in the caller's table and take a reference on it. */
++	error = fget(td, fd, &cap_no_rights, &fp);
++	if (error != 0)
++		return (error);
++	/* Only memfd / shm_open objects get the Linux treatment. */
++	if (fp->f_type != DTYPE_SHM) {
++		fdrop(fp, td);
++		return (EOPNOTSUPP);
++	}
++	/* Same rule as dupfdopen(): no more access than the original fd. */
++	if (((mode & (FREAD | FWRITE)) | fp->f_flag) != fp->f_flag) {
++		fdrop(fp, td);
++		return (EACCES);
++	}
++	/* Allocate an empty struct file, not yet in any descriptor table. */
++	error = falloc_noinstall(td, &nfp);
++	if (error != 0) {
++		fdrop(fp, td);
++		return (error);
++	}
++	/* The new file holds its own reference on the shm object. */
++	shmfd = shm_hold(fp->f_data);
++	/* Fill it in as a shm file: asked access mode, offset 0. */
++	finit(nfp, mode & (FREAD | FWRITE), DTYPE_SHM, shmfd, &shm_ops);
++	/* Done with the original descriptor. */
++	fdrop(fp, td);
++	/* Put the new file in a free slot; dupfdopen() moves it from there. */
++	error = finstall(td, nfp, newfdp, 0, NULL);
++	/* finstall() took its own reference (or failed); drop ours. */
++	fdrop(nfp, td);
+ 	return (error);
+ }
+ 
+@@ -415,9 +478,29 @@
+ fdesc_open(struct vop_open_args *ap)
+ {
+ 	struct vnode *vp = ap->a_vp;
++	int error, newfd;
+ 
+ 	if (VTOFDESC(vp)->fd_type == Froot)
+ 		return (0);
++
++	/*
++	 * Linux process opening a memfd/shm through /dev/fd (that is, Linux
++	 * /proc/self/fd/N): give it a new open file at offset 0, as Linux
++	 * does (see fdesc_open_shm_linux() above). ENXIO tells dupfdopen() to
++	 * move descriptor td_dupfd into place instead of dup()ing it.
++	 */
++	if (SV_CURPROC_ABI() == SV_ABI_LINUX &&
++	    VTOFDESC(vp)->fd_type == Fdesc) {
++		error = fdesc_open_shm_linux(ap->a_td, VTOFDESC(vp)->fd_fd,
++		    ap->a_mode, &newfd);
++		if (error == 0) {
++			ap->a_td->td_dupfd = newfd;	/* temp fd to move */
++			return (ENXIO);			/* "move", not "dup" */
++		}
++		if (error != EOPNOTSUPP)
++			return (error);		/* real failure: report it */
++		/* not a shm object: fall through to the usual dup */
++	}
+ 
+ 	/*
+ 	 * XXX Kludge: set td->td_proc->p_dupfd to contain the value of the file
+@@ -674,6 +757,7 @@
+ 	struct uio *uio;
+ 	struct file *fp;
+ 	char *freepath, *fullpath;
++	const char *shmpath;		/* Hearth PLAN 132: a memfd's name */
+ 	size_t pathlen;
+ 	int lockflags, fd_fd;
+ 	int error;
+@@ -696,6 +780,20 @@
+ 		vp = fp->f_vnode;
+ 		error = vn_fullpath(vp, &fullpath, &freepath);
+ 		break;
++	case DTYPE_SHM:
++		/*
++		 * Hearth PLAN 132: a Linux memfd (linux64 keeps its name as
++		 * shm_path "memfd:<name>") reads back as Linux shows it:
++		 * "/memfd:<name> (deleted)".  Other shm stays as before.
++		 */
++		shmpath = ((struct shmfd *)fp->f_data)->shm_path; /* set once */
++		if (shmpath != NULL && strncmp(shmpath, "memfd:", 6) == 0) {
++			freepath = malloc(MAXPATHLEN, M_TEMP, M_WAITOK); /* freed below */
++			snprintf(freepath, MAXPATHLEN, "/%s (deleted)", shmpath);
++			fullpath = freepath;
++		} else
++			fullpath = "anon_inode:[unknown]";
++		break;
+ 	default:
+ 		fullpath = "anon_inode:[unknown]";
+ 		break;
+--- a/sys/compat/linprocfs/linprocfs.c
++++ b/sys/compat/linprocfs/linprocfs.c
+@@ -42,6 +42,8 @@
+ #include "opt_inet.h"
+ 
+ #include <sys/param.h>
++#include <sys/stat.h>	/* Hearth PLAN 132 */
++#include <sys/mman.h>	/* Hearth PLAN 132 */
+ #include <sys/systm.h>
+ #include <sys/blist.h>
+ #include <sys/conf.h>
+@@ -1269,6 +1271,26 @@
+ 
+ 	ret = proc_getargv(td, p, sb);
+ 	return (ret);
++}
++
++/*
++ * Filler function for proc/pid/comm (Hearth PLAN 118).
++ *
++ * Linux has /proc/<pid>/comm for every process: the task name, at most
++ * TASK_COMM_LEN - 1 = 15 characters, then a newline. It is the same name
++ * /proc/<pid>/status shows as "Name:" and that prctl(PR_SET_NAME) sets
++ * (linux_prctl stores it in p_comm). Linux programs read it to learn who
++ * started them: Easy Anti-Cheat reads /proc/<getppid()>/comm, and with no
++ * such file under linprocfs its report to EAC's servers was incomplete.
++ */
++static int
++linprocfs_doproccomm(PFS_FILL_ARGS)
++{
++
++	PROC_LOCK(p);				/* p_comm can change (prctl) */
++	sbuf_printf(sb, "%.15s\n", p->p_comm);	/* Linux: 15 chars + '\n' */
++	PROC_UNLOCK(p);
++	return (0);
+ }
+ 
+ /*
+@@ -1296,6 +1318,33 @@
+ /*
+  * Filler function for proc/pid/maps
+  */
++/*
++ * Hearth PLAN 132: the device number fstat() reports for every POSIX shm /
++ * memfd object (uipc_shm.c's static shm_dev_ino).  A maps line of a memfd
++ * must carry the same device and inode as fstat() of its descriptor, as on
++ * Linux.  Not exported, so learn it once: open an anonymous shm object in
++ * the reading thread, fstat() it, close it.  NODEV until known.
++ */
++static dev_t linprocfs_shm_dev = NODEV;	/* fstat()'s st_dev for shm */
++
++static dev_t
++linprocfs_get_shm_dev(struct thread *td)
++{
++	struct stat sb;				/* fstat() of the probe */
++	int fd;					/* the probe's descriptor */
++
++	if (linprocfs_shm_dev != NODEV)		/* learned already */
++		return (linprocfs_shm_dev);
++	if (kern_shm_open2(td, SHM_ANON, O_RDWR | O_CLOEXEC, 0600, 0, NULL,
++	    "linprocfs-probe", NULL) != 0)
++		return (NODEV);			/* e.g. out of descriptors */
++	fd = td->td_retval[0];			/* the read() sets its own later */
++	if (kern_fstat(td, fd, &sb) == 0)
++		linprocfs_shm_dev = sb.st_dev;	/* the same for every shm object */
++	kern_close(td, fd);
++	return (linprocfs_shm_dev);
++}
++
+ static int
+ linprocfs_doprocmaps(PFS_FILL_ARGS)
+ {
+@@ -1310,9 +1359,11 @@
+ 	char *name = "", *freename = NULL;
+ 	const char *l_map_str;
+ 	ino_t ino;
++	dev_t fsid;		/* Hearth: device of the mapped file (vattr va_fsid) */
+ 	int error;
+ 	struct vnode *vp;
+ 	struct vattr vat;
++	struct shmfd *shmfd;	/* Hearth PLAN 132: a mapped shm/memfd object */
+ 	bool private;
+ 
+ 	if (uio->uio_rw != UIO_READ)
+@@ -1357,10 +1408,24 @@
+ 		last_timestamp = map->timestamp;
+ 		vm_map_unlock_read(map);
+ 		ino = 0;
++		fsid = NODEV;		/* Hearth: no file -> printed as 00:00, as Linux does */
++		shmfd = NULL;
+ 		if (lobj) {
+ 			vp = vm_object_vnode(lobj);
+ 			if (vp != NULL)
+ 				vref(vp);
++			/*
++			 * Hearth PLAN 132: a POSIX shm / memfd mapping.  Find its
++			 * shmfd as shm_get_path() does and hold it, so it can be
++			 * read after the objects are unlocked below.
++			 */
++			if (vp == NULL && (lobj->flags & OBJ_POSIXSHM) != 0) {
++				shmfd = lobj->type == OBJT_PHYS ?
++				    lobj->un_pager.phys.phys_priv :	/* largepage */
++				    lobj->un_pager.swp.swp_priv;	/* normal shm */
++				if (shmfd != NULL)
++					shm_hold(shmfd);	/* dropped below */
++			}
+ 			if (lobj != obj)
+ 				VM_OBJECT_RUNLOCK(lobj);
+ 			VM_OBJECT_RUNLOCK(obj);
+@@ -1369,7 +1434,27 @@
+ 				vn_lock(vp, LK_SHARED | LK_RETRY);
+ 				VOP_GETATTR(vp, &vat, td->td_ucred);
+ 				ino = vat.va_fileid;
++				fsid = vat.va_fsid;	/* Hearth: the file's device, as stat() reports it */
+ 				vput(vp);
++			} else if (shmfd != NULL) {
++				/*
++				 * Hearth PLAN 132: Linux prints a memfd as
++				 * "/memfd:<name> (deleted)" with fstat()'s device
++				 * and inode.  linux64 keeps the name as shm_path
++				 * "memfd:<name>"; other shm gets device and inode
++				 * only.
++				 */
++				if (shmfd->shm_path != NULL &&
++				    strncmp(shmfd->shm_path, "memfd:", 6) == 0) {
++					freename = malloc(MAXPATHLEN, M_TEMP,
++					    M_WAITOK);		/* freed after printing */
++					snprintf(freename, MAXPATHLEN,
++					    "/%s (deleted)", shmfd->shm_path);
++					name = freename;
++				}
++				ino = shmfd->shm_ino;		/* fstat()'s st_ino */
++				fsid = linprocfs_get_shm_dev(td); /* fstat()'s st_dev */
++				shm_drop(shmfd);
+ 			} else if (SV_PROC_ABI(p) == SV_ABI_LINUX) {
+ 				/*
+ 				 * sv_shared_page_base pointed out to the
+@@ -1395,8 +1480,14 @@
+ 		    (e_prot & VM_PROT_EXECUTE)?"x":"-",
+ 		    private ? "p" : "s",
+ 		    (u_long)off,
+-		    0,
+-		    0,
++		    /*
++		     * Hearth: Linux prints the mapped file's device here; 0:0
++		     * made a maps line disagree with stat() of the same file.
++		     * Encoded as the Linuxulator's stat() encodes st_dev
++		     * (linux_new_encode_dev), so the two match.
++		     */
++		    linux_encode_major(fsid),	/* Hearth: 12-bit Linux major */
++		    linux_encode_minor(fsid),	/* Hearth: 20-bit Linux minor */
+ 		    (u_long)ino,
+ 		    *name ? "     " : " ",
+ 		    name
+@@ -2420,6 +2511,9 @@
+ 	pfs_create_dir(root, &dir, "pid", NULL, NULL, NULL, PFS_PROCDEP);
+ 	pfs_create_file(dir, NULL, "cmdline", &linprocfs_doproccmdline, NULL,
+ 	    NULL, NULL, PFS_RD);
++	/* Linux /proc/<pid>/comm: task name (see linprocfs_doproccomm) */
++	pfs_create_file(dir, NULL, "comm", &linprocfs_doproccomm, NULL,
++	    NULL, NULL, PFS_RD);
+ 	pfs_create_link(dir, NULL, "cwd", &linprocfs_doproccwd, NULL, NULL,
+ 	    NULL, 0);
+ 	pfs_create_file(dir, NULL, "environ", &linprocfs_doprocenviron, NULL,

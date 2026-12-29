@@ -1,0 +1,111 @@
+--- a/sys/fs/fdescfs/fdesc_vnops.c
++++ b/sys/fs/fdescfs/fdesc_vnops.c
+@@ -47,11 +47,13 @@
+ #include <sys/mutex.h>
+ #include <sys/malloc.h>
+ #include <sys/file.h>	/* Must come after sys/malloc.h */
++#include <sys/mman.h>	/* shm_hold(), shm_ops: memfd/shm file objects */
+ #include <sys/mount.h>
+ #include <sys/namei.h>
+ #include <sys/proc.h>
+ #include <sys/stat.h>
+ #include <sys/syscallsubr.h>
++#include <sys/sysent.h>	/* SV_CURPROC_ABI(): is the caller a Linux process? */
+ #include <sys/unistd.h>
+ #include <sys/vnode.h>
+ 
+@@ -411,13 +413,94 @@
+ 	return (error);
+ }
+ 
++/*
++ * Linux semantics for open("/proc/self/fd/N") on a memfd / POSIX shm
++ * descriptor (Hearth PLAN 116).
++ *
++ * Linux treats /proc/<pid>/fd/N as a "magic link": opening it creates a NEW
++ * open file description for the same object, with its own offset starting
++ * at 0. FreeBSD's fdescfs dup()s the descriptor instead, so the new fd
++ * shares the old file offset. Linux programs that write a library into a
++ * memfd and then dlopen("/proc/self/fd/N") (Easy Anti-Cheat's loader does
++ * exactly this) then read from the end of the file and fail with "file too
++ * short". Only shm objects need this: they have no vnode, so the "nodup"
++ * mount option (which reopens vnodes) cannot help them.
++ *
++ * Called from fdesc_open() for Linux processes only. On success *newfdp is
++ * a temporary descriptor holding a fresh file for the same shm object;
++ * fdesc_open() hands it to dupfdopen() with ENXIO, which moves it to the
++ * descriptor open() returns and frees the temporary slot. Returns
++ * EOPNOTSUPP when fd is not a shm object (the caller keeps the old dup
++ * behaviour), or an errno on failure.
++ */
+ static int
++fdesc_open_shm_linux(struct thread *td, int fd, int mode, int *newfdp)
++{
++	struct file *fp;	/* the descriptor named by /dev/fd/N */
++	struct file *nfp;	/* the new open file we create */
++	struct shmfd *shmfd;	/* the shared memory object behind both */
++	int error;
++
++	/* Look up fd N in the caller's table and take a reference on it. */
++	error = fget(td, fd, &cap_no_rights, &fp);
++	if (error != 0)
++		return (error);
++	/* Only memfd / shm_open objects get the Linux treatment. */
++	if (fp->f_type != DTYPE_SHM) {
++		fdrop(fp, td);
++		return (EOPNOTSUPP);
++	}
++	/* Same rule as dupfdopen(): no more access than the original fd. */
++	if (((mode & (FREAD | FWRITE)) | fp->f_flag) != fp->f_flag) {
++		fdrop(fp, td);
++		return (EACCES);
++	}
++	/* Allocate an empty struct file, not yet in any descriptor table. */
++	error = falloc_noinstall(td, &nfp);
++	if (error != 0) {
++		fdrop(fp, td);
++		return (error);
++	}
++	/* The new file holds its own reference on the shm object. */
++	shmfd = shm_hold(fp->f_data);
++	/* Fill it in as a shm file: asked access mode, offset 0. */
++	finit(nfp, mode & (FREAD | FWRITE), DTYPE_SHM, shmfd, &shm_ops);
++	/* Done with the original descriptor. */
++	fdrop(fp, td);
++	/* Put the new file in a free slot; dupfdopen() moves it from there. */
++	error = finstall(td, nfp, newfdp, 0, NULL);
++	/* finstall() took its own reference (or failed); drop ours. */
++	fdrop(nfp, td);
++	return (error);
++}
++
++static int
+ fdesc_open(struct vop_open_args *ap)
+ {
+ 	struct vnode *vp = ap->a_vp;
++	int error, newfd;
+ 
+ 	if (VTOFDESC(vp)->fd_type == Froot)
+ 		return (0);
++
++	/*
++	 * Linux process opening a memfd/shm through /dev/fd (that is, Linux
++	 * /proc/self/fd/N): give it a new open file at offset 0, as Linux
++	 * does (see fdesc_open_shm_linux() above). ENXIO tells dupfdopen() to
++	 * move descriptor td_dupfd into place instead of dup()ing it.
++	 */
++	if (SV_CURPROC_ABI() == SV_ABI_LINUX &&
++	    VTOFDESC(vp)->fd_type == Fdesc) {
++		error = fdesc_open_shm_linux(ap->a_td, VTOFDESC(vp)->fd_fd,
++		    ap->a_mode, &newfd);
++		if (error == 0) {
++			ap->a_td->td_dupfd = newfd;	/* temp fd to move */
++			return (ENXIO);			/* "move", not "dup" */
++		}
++		if (error != EOPNOTSUPP)
++			return (error);		/* real failure: report it */
++		/* not a shm object: fall through to the usual dup */
++	}
+ 
+ 	/*
+ 	 * XXX Kludge: set td->td_proc->p_dupfd to contain the value of the file

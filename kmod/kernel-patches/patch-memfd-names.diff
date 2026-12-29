@@ -1,0 +1,97 @@
+diff --git a/sys/kern/uipc_shm.c b/sys/kern/uipc_shm.c
+index fa80eab..62041bb 100644
+--- a/sys/kern/uipc_shm.c
++++ b/sys/kern/uipc_shm.c
+@@ -1007,6 +1007,7 @@ shm_drop(struct shmfd *shmfd)
+ 			obj->un_pager.swp.swp_priv = NULL;
+ 		VM_OBJECT_WUNLOCK(obj);
+ 		vm_object_deallocate(obj);
++		free(shmfd->shm_memfd_name, M_SHMFD);	/* Hearth: memfd name (free(NULL) is a no-op) */
+ 		free(shmfd, M_SHMFD);
+ 	}
+ }
+@@ -1161,7 +1162,7 @@ shm_doremove(struct shm_mapping *map)
+ 
+ int
+ kern_shm_open2(struct thread *td, const char *userpath, int flags, mode_t mode,
+-    int shmflags, struct filecaps *fcaps, const char *name __unused,
++    int shmflags, struct filecaps *fcaps, const char *name,
+     struct shmfd *shmfd)
+ {
+ 	struct pwddesc *pdp;
+@@ -1271,6 +1272,14 @@ kern_shm_open2(struct thread *td, const char *userpath, int flags, mode_t mode,
+ 
+ 			shmfd->shm_seals = initial_seals;
+ 			shmfd->shm_flags = shmflags;
++			/*
++			 * Hearth: keep the memfd name.  `name` is a kernel
++			 * string here (sys_shm_open2() copies the user's in,
++			 * linux_memfd_create() passes its own buffer), already
++			 * "memfd:<name>" from libc or the Linuxulator.
++			 */
++			if (name != NULL && name[0] != '\0')		/* only when one was given */
++				shmfd->shm_memfd_name = strdup(name, M_SHMFD);	/* own copy, freed with the object */
+ 		}
+ 	} else {
+ 		fnv = fnv_32_str(path, FNV1_32_INIT);
+@@ -1957,6 +1966,8 @@ shm_fill_kinfo_locked(struct shmfd *shmfd, struct kinfo_file *kif, bool list)
+ 	kif->kf_type = KF_TYPE_SHM;
+ 	kif->kf_un.kf_file.kf_file_mode = S_IFREG | shmfd->shm_mode;
+ 	kif->kf_un.kf_file.kf_file_size = shmfd->shm_size;
++	if (shmfd->shm_path == NULL && shmfd->shm_memfd_name != NULL)	/* Hearth: anonymous memfd with a name */
++		strlcpy(kif->kf_path, shmfd->shm_memfd_name, sizeof(kif->kf_path));	/* "memfd:<name>", no jail prefix: not a path */
+ 	if (shmfd->shm_path != NULL) {
+ 		path = shmfd->shm_path;
+ 		pr_path = curthread->td_ucred->cr_prison->pr_path;
+@@ -2238,9 +2249,19 @@ kern_shm_open(struct thread *td, const char *path, int flags, mode_t mode,
+ int
+ sys_shm_open2(struct thread *td, struct shm_open2_args *uap)
+ {
++	char name[NAME_MAX + 1];	/* Hearth: kernel copy of the memfd name */
++	size_t done;			/* Hearth: bytes copied by copyinstr() */
+ 
++	/*
++	 * Hearth: kern_shm_open2() now keeps `name` for anonymous objects,
++	 * so hand it a kernel string.  A name that cannot be copied (bad
++	 * pointer, too long) is dropped, not an error: it stays optional,
++	 * as the comment above says.
++	 */
++	if (uap->name == NULL || copyinstr(uap->name, name, sizeof(name), &done) != 0)	/* no or unusable name */
++		name[0] = '\0';	/* Hearth: same as no name */
+ 	return (kern_shm_open2(td, uap->path, uap->flags, uap->mode,
+-	    uap->shmflags, NULL, uap->name, NULL));
++	    uap->shmflags, NULL, name[0] != '\0' ? name : NULL, NULL));	/* Hearth: kernel name or NULL */
+ }
+ 
+ int
+@@ -2263,8 +2284,9 @@ shm_get_path(struct vm_object *obj, char *path, size_t sz)
+ 		if (shmfd == NULL) {
+ 			error = ENXIO;
+ 		} else {
+-			strlcpy(path, shmfd->shm_path == NULL ? "anon" :
+-			    shmfd->shm_path, sz);
++			strlcpy(path, shmfd->shm_path != NULL ? shmfd->shm_path :
++			    shmfd->shm_memfd_name != NULL ? shmfd->shm_memfd_name :	/* Hearth: memfd name in kinfo_vmentry */
++			    "anon", sz);
+ 		}
+ 	}
+ 	if (error != 0)
+diff --git a/sys/sys/mman.h b/sys/sys/mman.h
+index e15cc43..6ff8cd8 100644
+--- a/sys/sys/mman.h
++++ b/sys/sys/mman.h
+@@ -286,6 +286,14 @@ struct shmfd {
+ 
+ 	struct label	*shm_label;		/* MAC label */
+ 	const char	*shm_path;
++	/*
++	 * Hearth: name given to memfd_create() for an anonymous object,
++	 * as "memfd:<name>" (M_SHMFD, freed in shm_drop()).  Reported in
++	 * kinfo_file/kinfo_vmentry so other processes (procstat, Linux
++	 * code reading /proc/<pid>/fd and maps) can see it, as on Linux.
++	 * NULL for named objects (they use shm_path) and unnamed ones.
++	 */
++	char		*shm_memfd_name;
+ 
+ 	struct rangelock shm_rl;
+ 	struct mtx	shm_mtx;

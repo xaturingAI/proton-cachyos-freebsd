@@ -2,6 +2,7 @@
 GLIBC_2.2.5 {
     global: setsockopt; getsockopt; sysconf; __sysconf; ptrace;
             raise; kill; waitpid; wait4; wait;
-            eac_netfix_ptrace_raw;
+            eac_netfix_ptrace_raw; eac_netfix_wait4_raw;
+            execve; execv; execvp; fexecve;
     local: *;
 };

@@ -54,6 +54,10 @@
  *      from the ELF loader.  A thread exiting frees its settings through
  *      the OSD destructor, winesud_thread_free().
  *
+ *   5. fork() calls winesud_fork() (a process_fork event handler), which
+ *      gives the child's thread a copy of the forking thread's settings,
+ *      so raw syscalls in a forked child are blocked too (PLAN.md 45).
+ *
  * Call flow summary:
  *
  *   ioctl(fd, WINESUD_IOC_ON)  -> winesud_ioctl() -> winesud_on()
@@ -63,6 +67,7 @@
  *                                   -> winesud_must_block()
  *                                   -> winesud_divert() -> winesud_blocked()
  *   exec()                     -> winesud_onexec_old()
+ *   fork()                     -> winesud_fork() (child gets a copy)
  *   thread exit / OFF / unload -> winesud_thread_free()
  *   kldload / kldunload        -> winesud_modevent()
  *
@@ -77,6 +82,7 @@
 #include <sys/param.h>		/* basic kernel types and macros */
 #include <sys/systm.h>		/* printf, memset, fubyte */
 #include <sys/conf.h>		/* cdevsw, make_dev_s, destroy_dev */
+#include <sys/eventhandler.h>	/* process_fork event */
 #include <sys/kernel.h>		/* SYSINIT-level module plumbing */
 #include <sys/lock.h>		/* needed before mutex.h / sx.h */
 #include <sys/malloc.h>		/* malloc, free, MALLOC_DEFINE */
@@ -139,6 +145,7 @@ static struct winesud_sv *winesud_svs[WINESUD_MAX_SV]; /* clone table */
 static bool winesud_unloading;			/* set while unload checks */
 static u_int winesud_osd_slot;			/* our per-thread OSD slot */
 static struct cdev *winesud_cdev;		/* the /dev/winesud node */
+static eventhandler_tag winesud_fork_tag;	/* our process_fork hook */
 
 /* ======================================================================== */
 /* The blocked-syscall path                                                 */
@@ -472,6 +479,48 @@ winesud_on(struct thread *td, const struct winesud_args *a)
 	return (0);
 }
 
+/*
+ * process_fork event: give the child's thread a copy of the settings of
+ * the thread that called fork().  The child's only thread IS a copy of
+ * that thread: same code, same memory, same selector byte (at the same
+ * address), same allowed ranges.  Without this, a forked child's raw
+ * syscalls reach the FreeBSD kernel unchecked.  Easy Anti-Cheat's Linux
+ * module forks a child for its ptrace self-check, and the child's raw
+ * Linux syscalls then ran the FreeBSD syscall with the same number:
+ * Linux memfd_create (319) ran FreeBSD's old aio_write, and Linux
+ * write (1) ran FreeBSD exit (PLAN.md item 45).  With a copy, they are
+ * blocked and Wine's SIGSYS handler emulates them, as in the parent.
+ * exec() in the child still drops them (winesud_onexec_old).
+ * Called by: do_fork() in kern_fork.c, in the parent's context (curthread
+ * = the forking thread), after the child is fully set up and before it
+ * first runs.  No locks held, so M_WAITOK is fine.
+ */
+static void
+winesud_fork(void *arg __unused, struct proc *p1, struct proc *p2,
+    int flags __unused)
+{
+	struct winesud_thread *wt;	/* the forking thread's settings */
+	struct winesud_thread *nwt;	/* the child's copy */
+	struct thread *td2;		/* the child's (only) thread */
+	void **rsv;			/* pre-allocated OSD storage */
+
+	/* Only a registered thread forking within its own process. */
+	if (curthread->td_proc != p1)
+		return;
+	wt = osd_thread_get_unlocked(curthread, winesud_osd_slot);
+	if (wt == NULL)
+		return;				/* not registered: nothing to copy */
+	/* The child must use the same clone, or our hook never runs there. */
+	if (p2->p_sysent != p1->p_sysent)
+		return;
+	td2 = FIRST_THREAD_IN_PROC(p2);
+	nwt = malloc(sizeof(*nwt), M_WINESUD, M_WAITOK);
+	*nwt = *wt;				/* same selector, same ranges */
+	rsv = osd_reserve(winesud_osd_slot);	/* cannot fail */
+	if (osd_thread_set_reserved(td2, winesud_osd_slot, rsv, nwt) != 0)
+		free(nwt, M_WINESUD);		/* child runs unregistered */
+}
+
 /* ======================================================================== */
 /* /dev/winesud                                                             */
 /* ======================================================================== */
@@ -571,8 +620,12 @@ winesud_modevent(module_t mod __unused, int type, void *arg __unused)
 		if (error != 0) {		/* undo everything */
 			osd_thread_deregister(winesud_osd_slot);
 			sx_destroy(&winesud_lock);
+			return (error);
 		}
-		return (error);
+		/* Forked children keep their thread's settings. */
+		winesud_fork_tag = EVENTHANDLER_REGISTER(process_fork,
+		    winesud_fork, NULL, EVENTHANDLER_PRI_ANY);
+		return (0);
 
 	case MOD_UNLOAD:
 		/* Stop new WINESUD_IOC_ON calls from switching processes. */
@@ -585,6 +638,8 @@ winesud_modevent(module_t mod __unused, int type, void *arg __unused)
 			sx_xunlock(&winesud_lock);
 			return (EBUSY);
 		}
+		/* No more copies into new children. */
+		EVENTHANDLER_DEREGISTER(process_fork, winesud_fork_tag);
 		destroy_dev(winesud_cdev);	/* waits for running ioctls */
 		/* Frees every thread's settings through winesud_thread_free. */
 		osd_thread_deregister(winesud_osd_slot);

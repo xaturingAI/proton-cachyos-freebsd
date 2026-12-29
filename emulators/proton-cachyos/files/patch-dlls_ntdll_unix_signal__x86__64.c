@@ -1,4 +1,4 @@
---- dlls/ntdll/unix/signal_x86_64.c.orig	2026-10-20 11:07:14 UTC
+--- dlls/ntdll/unix/signal_x86_64.c.orig	2026-12-13 22:41:15 UTC
 +++ dlls/ntdll/unix/signal_x86_64.c
 @@ -208,8 +208,35 @@ __ASM_GLOBAL_FUNC( modify_ldt,
  
@@ -77,7 +77,162 @@
  #elif defined __APPLE__
                     "movq %rcx,%r10\n\t"
                     "movq %r13,%rdi\n\t"
-@@ -2829,7 +2876,972 @@ static void usr1_handler( int signal, siginfo_t *sigin
+@@ -2554,6 +2601,51 @@ static inline BOOL check_invalid_gsbase( ucontext_t *u
+ }
+ 
+ 
++#ifdef __FreeBSD__
++#include <sys/thr.h>
++#include <sys/linker.h>
++/***********************************************************************
++ *           foreign_thread_signal
++ *
++ * A hardware signal on a thread Wine did not create (PLAN 71).  Wine keeps
++ * the TEB in GSBASE; threads started by EAC's Linux module or by NVIDIA's
++ * driver (VK_NV_low_latency2 "vkLowLatencySleepTiming", PLAN 66) have
++ * GSBASE 0.  init_handler()/save_context() would read the TEB through it
++ * and fault inside the handler, so the core showed segv_handler instead of
++ * the real fault.  No Windows exception can be raised there (no TEB, no SEH
++ * chain): log the fault, give the signal its default action and return,
++ * so the faulting instruction runs again and the kernel ends the process
++ * with a core at the real place.  SIGTRAP is only logged.
++ * Returns TRUE when the signal was a foreign thread's.
++ */
++static BOOL foreign_thread_signal( int signal, siginfo_t *siginfo, void *sigcontext )
++{
++    ucontext_t *uc = sigcontext;
++    void *gs = NULL;
++    char buf[320];
++    long tid = 0;
++    int n;
++
++    amd64_get_gsbase( &gs );
++    if (gs) return FALSE;
++    thr_self( &tid );
++    n = snprintf( buf, sizeof(buf),
++                  "wine: signal %d (code %d) on thread %ld that Wine did not create: rip %p, address %p%s\n",
++                  signal, siginfo->si_code, tid, (void *)RIP_sig(uc), siginfo->si_addr,
++                  signal == SIGTRAP ? "; ignored" : "; no Windows exception possible, default action (core at the real fault)" );
++    if (n > 0) write( 2, buf, min( n, (int)sizeof(buf) - 1 ) );
++    if (signal != SIGTRAP)
++    {
++        struct sigaction dfl;
++        memset( &dfl, 0, sizeof(dfl) );
++        dfl.sa_handler = SIG_DFL;
++        syscall( SYS_sigaction, signal, &dfl, NULL );   /* the kernel's table, as for SIGSYS */
++    }
++    return TRUE;
++}
++#endif
++
++
+ /**********************************************************************
+  *		segv_handler
+  *
+@@ -2573,6 +2665,9 @@ static void segv_handler( int signal, siginfo_t *sigin
+                                (ULONG_PTR *)&RDX_sig(ucontext) ))
+         return;
+ 
++#ifdef __FreeBSD__
++    if (foreign_thread_signal( signal, siginfo, sigcontext )) return;
++#endif
+     init_handler( sigcontext );
+     rec.ExceptionAddress = (void *)RIP_sig(ucontext);
+     save_context( &context, ucontext );
+@@ -2659,6 +2754,31 @@ static void segv_handler( int signal, siginfo_t *sigin
+ }
+ 
+ 
++/* Check whether a SIGTRAP was sent for an int3 instruction. The kernel sends those with
++ * SI_KERNEL, single-step and hardware breakpoint traps have their own codes. The trap number
++ * in the signal context is normally 3 for them, but not always: in a process that maps a file
++ * with uprobes, like the host libc under an eBPF monitor, the kernel first takes every int3 for
++ * a possible uprobe and then sends the SIGTRAP without setting the trap number, which is left
++ * at that of the thread's previous trap. Only then look at the instruction, and read it under
++ * the virtual lock: another thread may have made the page inaccessible since the int3 ran. */
++static BOOL is_int3_trap( const siginfo_t *siginfo, ucontext_t *ucontext )
++{
++#ifdef SI_KERNEL
++    const BYTE *ip = (const BYTE *)RIP_sig(ucontext);
++    BYTE instr[2];
++
++    if (siginfo->si_code != SI_KERNEL) return FALSE;
++    if (TRAP_sig(ucontext) == TRAP_x86_BPTFLT) return TRUE;
++    if (virtual_uninterrupted_read_memory( ip - 1, &instr[1], 1 ) != 1) return FALSE;
++    if (instr[1] == 0xcc) return TRUE;
++    return instr[1] == 0x03 && virtual_uninterrupted_read_memory( ip - 2, &instr[0], 1 ) == 1 &&
++           instr[0] == 0xcd;
++#else
++    return FALSE;
++#endif
++}
++
++
+ /**********************************************************************
+  *		trap_handler
+  *
+@@ -2666,16 +2786,40 @@ static void trap_handler( int signal, siginfo_t *sigin
+  */
+ static void trap_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+ {
+-    ucontext_t *ucontext = init_handler( sigcontext );
++    ucontext_t *ucontext;
+     EXCEPTION_RECORD rec = { 0 };
+     struct xcontext context;
+ 
++#ifdef __FreeBSD__
++    if (foreign_thread_signal( signal, siginfo, sigcontext )) return;
++#endif
++    ucontext = init_handler( sigcontext );
++
++#ifdef __FreeBSD__
++    /* FreeBSD's amd64_syscall() posts a TRAP_TRACE SIGTRAP after every
++     * syscall made with the trap flag set, even when winesud turned that
++     * syscall into a SIGSYS.  The SIGSYS frame is already built by then, so
++     * this SIGTRAP arrives with rip at the signal trampoline (FreeBSD's
++     * sigcode starts with "call *(%rsp)", ff 14 24) before the SIGSYS
++     * handler has run.  Linux sends no such trap: the real single step comes
++     * after the SIGSYS handler returns and sigreturn restores TF.  EAC tests
++     * this (raw invalid syscall with TF set).  Ignore the extra trap. */
++    if (siginfo->si_code == TRAP_TRACE && siginfo->si_addr == (void *)RIP_sig(ucontext))
++    {
++        const unsigned char *pc = (const unsigned char *)RIP_sig(ucontext);
++        if (pc[0] == 0xff && pc[1] == 0x14 && pc[2] == 0x24)
++        {
++            TRACE_(seh)( "ignoring FreeBSD post-syscall trace trap at sigcode %p\n", pc );
++            return;
++        }
++    }
++#endif
+     if (handle_syscall_trap( ucontext, siginfo )) return;
+ 
+     rec.ExceptionAddress = (void *)RIP_sig(ucontext);
+     save_context( &context, ucontext );
+ 
+-    switch (TRAP_sig(ucontext))
++    switch (is_int3_trap( siginfo, ucontext ) ? TRAP_x86_BPTFLT : TRAP_sig(ucontext))
+     {
+     case TRAP_x86_TRCTRAP:
+         rec.ExceptionCode = EXCEPTION_SINGLE_STEP;
+@@ -2700,10 +2844,15 @@ static void fpe_handler( int signal, siginfo_t *siginf
+  */
+ static void fpe_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+ {
+-    ucontext_t *ucontext = init_handler( sigcontext );
+-    EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig(ucontext) };
++    ucontext_t *ucontext;
++    EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)RIP_sig( (ucontext_t *)sigcontext ) };
+     struct xcontext context;
+ 
++#ifdef __FreeBSD__
++    if (foreign_thread_signal( signal, siginfo, sigcontext )) return;
++#endif
++    ucontext = init_handler( sigcontext );
++
+     save_context( &context, sigcontext );
+ 
+     switch (siginfo->si_code)
+@@ -2868,18 +3017,1267 @@ static void usr1_handler( int signal, siginfo_t *sigin
      }
  }
  
@@ -258,19 +413,95 @@
 +    return (int)strlen( buf );
 +}
 +
++/*
++ * process_vm_readv/writev (Linux 310/311) for EAC's Linux module, which
++ * reads the game child it traces (PLAN 51).  FreeBSD has neither syscall
++ * (roadmap gap 1); linprocfs's /compat/linux/proc/<pid>/mem gives the same
++ * access (proc_rwmem, same-user rule p_candebug) with pread/pwrite at the
++ * remote address.  Linux semantics: copy iovec by iovec, return the bytes
++ * moved; a short copy stops there; -errno only when nothing moved
++ * (ESRCH for a missing process, EFAULT for a bad remote address).
++ * struct iovec is the same on both systems.  Runs in the SIGSYS handler:
++ * open/pread/pwrite/close only.
++ */
++static long linux_process_vm( int write, pid_t pid, const struct iovec *liov, unsigned long lcnt,
++                              const struct iovec *riov, unsigned long rcnt )
++{
++    char memp[64];
++    unsigned long li = 0, ri = 0;
++    size_t loff = 0, roff = 0;
++    long total = 0;
++    int fd;
++
++    if (lcnt > 1024 || rcnt > 1024) return -22;          /* EINVAL, like Linux UIO_MAXIOV */
++    snprintf( memp, sizeof(memp), "/compat/linux/proc/%d/mem", (int)pid );
++    if ((fd = open( memp, write ? O_RDWR : O_RDONLY )) == -1)
++        return errno == ENOENT ? -3 : -linux_errno( errno );   /* ESRCH */
++    while (li < lcnt && ri < rcnt)
++    {
++        size_t lleft = liov[li].iov_len - loff, rleft = riov[ri].iov_len - roff;
++        size_t n = lleft < rleft ? lleft : rleft;
++        ssize_t got;
++
++        if (!lleft) { li++; loff = 0; continue; }
++        if (!rleft) { ri++; roff = 0; continue; }
++        got = write ? pwrite( fd, (char *)liov[li].iov_base + loff, n, (off_t)((char *)riov[ri].iov_base + roff - (char *)0) )
++                    : pread( fd, (char *)liov[li].iov_base + loff, n, (off_t)((char *)riov[ri].iov_base + roff - (char *)0) );
++        if (got <= 0)
++        {
++            if (!total) total = got == 0 ? -14 : -linux_errno( errno );   /* EFAULT */
++            break;
++        }
++        total += got;
++        loff += got;
++        roff += got;
++        if ((size_t)got < n) break;                    /* partial: stop, like Linux */
++    }
++    close( fd );
++    TRACE_(seh)( "process_vm_%s(%d) = %ld\n", write ? "writev" : "readv", (int)pid, total );
++    return total;
++}
++
++/* "/compat/linux/proc/<pid>/<sub>" (linprocfs, which Proton on FreeBSD
++ * needs mounted) when that file exists: Linux-format proc files for any
++ * process, native ones too.  0 if not there. */
++static int linprocfs_path( pid_t pid, const char *sub, char *buf, size_t size )
++{
++    int n = snprintf( buf, size, "/compat/linux/proc/%d/%s", (int)pid, sub );
++    return n > 0 && (size_t)n < size && !strstr( sub, ".." ) && access( buf, F_OK ) == 0;
++}
++
++/* Full path of another process's executable (Linux /proc/<pid>/exe);
++ * -1 with errno ESRCH when there is no such process. */
++static int pid_exe_path( pid_t pid, char *buf, size_t size )
++{
++    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, pid };
++    size_t len = size;
++
++    if (sysctl( mib, 4, buf, &len, NULL, 0 ) == -1) return -1;
++    return (int)strlen( buf );
++}
++
 +/* Build Linux /proc/self/maps text from the kernel's view of our memory
 + * (KERN_PROC_VMMAP, the same data `procstat -v` prints) into a memfd, and
 + * return that fd at offset 0.  Line format, as in Linux fs/proc/task_mmu.c:
 + *   start-end perms offset major:minor inode   path
 + * The buffers come from mmap, not malloc: we are inside a signal handler. */
-+static long linux_proc_maps_fd( long lflags )
++/* The EAC stand-in's generator (eac_proc_maps_fd, PLAN 85) writes the
++ * same text with Linux's device numbers, s/p, [stack], anonymous offset 0
++ * and memfd names; the code below stays as the fallback. */
++static long (*eac_proc_maps_fd)( int pid, long lflags );
++
++static long linux_proc_maps_fd( pid_t pid, long lflags )
 +{
-+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, getpid() };
++    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid };
 +    size_t len = 0, cap, out = 0;
 +    char *raw, *text, *p;
 +    int fd;
 +
-+    if (sysctl( mib, 4, NULL, &len, NULL, 0 ) == -1) return -linux_errno( errno );
++    if (eac_proc_maps_fd) return eac_proc_maps_fd( pid, lflags );
++
++    if (sysctl( mib, 4, NULL, &len, NULL, 0 ) == -1) return errno == ESRCH ? -2 : -linux_errno( errno );
 +    len = len * 4 / 3;                          /* the map can grow meanwhile */
 +    raw = mmap( NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
 +    if (raw == MAP_FAILED) return -12;          /* ENOMEM */
@@ -329,7 +560,7 @@
 +        close( fd );
 +        fd = -1;
 +    }
-+    TRACE_(seh)( "faked /proc/self/maps: %zu bytes, fd %d\n", out, fd );
++    TRACE_(seh)( "faked /proc/%d/maps: %zu bytes, fd %d\n", (int)pid, out, fd );
 +    munmap( text, cap );
 +    munmap( raw, len * 4 / 3 );
 +    return fd == -1 ? -linux_errno( errno ) : fd;
@@ -392,6 +623,15 @@
 + * for root-only files, like Linux for a normal user.  *mode gets the
 + * Linux file mode.
 + */
++/* PLAN 109: Linux's comm (and status Name:) is the main thread's name, which
++ * Wine sets to the exe name (prctl there, pthread_set_name_np in env.c
++ * here).  The kernel's p_comm stays the executable's name ("wine"); the
++ * first thread in kinfo_proc is the main thread while it lives. */
++static const char *linux_comm( const struct kinfo_proc *kp )
++{
++    return kp->ki_tdname[0] ? kp->ki_tdname : kp->ki_comm;
++}
++
 +static int linux_virtual_file( const char *path, char *buf, size_t size, int *mode )
 +{
 +    const char *sub = proc_self_sub( path );
@@ -420,11 +660,11 @@
 +            int n;
 +
 +            if (sysctl( mib, 4, &kp, &len, NULL, 0 ) != 0 || len < sizeof(kp)) return -2;   /* ENOENT */
-+            if (!strcmp( osub, "comm" )) return snprintf( buf, size, "%.15s\n", kp.ki_comm );
++            if (!strcmp( osub, "comm" )) return snprintf( buf, size, "%.15s\n", linux_comm( &kp ) );
 +            n = snprintf( buf, size,
 +                          "Name:\t%.15s\nState:\tS (sleeping)\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\n"
 +                          "TracerPid:\t%d\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nThreads:\t%d\n",
-+                          kp.ki_comm, kp.ki_pid, kp.ki_pid, kp.ki_ppid, kp.ki_tracer,
++                          linux_comm( &kp ), kp.ki_pid, kp.ki_pid, kp.ki_ppid, kp.ki_tracer,
 +                          kp.ki_ruid, kp.ki_uid, kp.ki_svuid, kp.ki_uid,
 +                          kp.ki_rgid, kp.ki_groups[0], kp.ki_svgid, kp.ki_groups[0], kp.ki_numthreads );
 +            return n < 0 ? 0 : ((size_t)n >= size ? (int)size - 1 : n);
@@ -439,8 +679,12 @@
 +        const char *name = "wine";
 +        int threads = 1, n;
 +
-+        if (sysctl( mib, 4, &kp, &len, NULL, 0 ) == 0 && len >= sizeof(kp)) threads = kp.ki_numthreads;
 +        if (self_exe_path( exe, sizeof(exe) ) > 0 && strrchr( exe, '/' )) name = strrchr( exe, '/' ) + 1;
++        if (sysctl( mib, 4, &kp, &len, NULL, 0 ) == 0 && len >= sizeof(kp))
++        {
++            threads = kp.ki_numthreads;
++            name = linux_comm( &kp );                      /* PLAN 109 */
++        }
 +        n = snprintf( buf, size,
 +                      "Name:\t%.15s\nUmask:\t0022\nState:\tS (sleeping)\nTgid:\t%d\nNgid:\t0\n"
 +                      "Pid:\t%d\nPPid:\t%d\nTracerPid:\t0\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n"
@@ -451,9 +695,13 @@
 +    }
 +    if (sub && !strcmp( sub, "comm" ))                     /* thread-group name + newline */
 +    {
++        int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
++        struct kinfo_proc kp;
++        size_t len = sizeof(kp);
 +        char exe[PATH_MAX];
 +        const char *name = "wine";
 +        if (self_exe_path( exe, sizeof(exe) ) > 0 && strrchr( exe, '/' )) name = strrchr( exe, '/' ) + 1;
++        if (sysctl( mib, 4, &kp, &len, NULL, 0 ) == 0 && len >= sizeof(kp)) name = linux_comm( &kp );   /* PLAN 109 */
 +        return snprintf( buf, size, "%.15s\n", name );
 +    }
 +    if (sub && !strcmp( sub, "cmdline" ))                  /* NUL-separated arguments */
@@ -479,7 +727,7 @@
 +                           i, vendor, model, i, ncpu );
 +        return n;
 +    }
-+    if (!strcmp( path, "/proc/mounts" ) || (sub && !strcmp( sub, "mounts" )))
++    if (!strcmp( path, "/proc/mounts" ) || !strcmp( path, "/etc/mtab" ) || (sub && !strcmp( sub, "mounts" )))
 +    {
 +        /* Linux mounts format from the real mount table (getfsstat):
 +         *   source mountpoint fstype rw|ro 0 0
@@ -504,6 +752,45 @@
 +        munmap( fs, bytes );
 +        return n;
 +    }
++    /* Linux files FreeBSD lacks or answers differently (PLAN 71 audit; same
++     * as the EAC stand-in): /etc/mtab (above, = /proc/mounts), /etc/hostname,
++     * and container probes under an unreadable /run (EACCES here, ENOENT on
++     * a Linux host outside a container). */
++    if (!strcmp( path, "/etc/hostname" ))
++    {
++        int n;
++        if (gethostname( buf, size - 2 )) return -2;
++        buf[size - 2] = 0;
++        n = strlen( buf );
++        buf[n++] = '\n';
++        return n;
++    }
++    if ((!strncmp( path, "/run/host/", 10 ) || !strcmp( path, "/run/.containerenv" )) &&
++        access( path, F_OK ) == -1 && errno == EACCES)
++        return -2;
++    if (!strcmp( path, "/proc/modules" ))
++    {
++        /* Linux format from the real kernel module list (PLAN 71; same as
++         * the EAC stand-in's): linprocfs leaves it empty, Linux never does.
++         * "<name> <size> <refs> - Live 0x0000000000000000", kernel left out. */
++        struct kld_file_stat st;
++        int id, n = 0;
++        for (id = kldnext( 0 ); id > 0 && n + 128 < (int)size; id = kldnext( id ))
++        {
++            char name[MAXPATHLEN], *dot;
++            int w;
++            st.version = sizeof(st);
++            if (kldstat( id, &st )) continue;
++            snprintf( name, sizeof(name), "%s", st.name );
++            if ((dot = strstr( name, ".ko" )) && !dot[3]) *dot = 0;
++            if (!strcmp( name, "kernel" )) continue;
++            w = snprintf( buf + n, size - n, "%s %zu %d - Live 0x0000000000000000\n",
++                          name, st.size, st.refs > 0 ? st.refs - 1 : 0 );
++            if (w < 0 || w >= (int)(size - n)) break;
++            n += w;
++        }
++        return n;
++    }
 +    if (!strcmp( path, "/proc/meminfo" ))
 +    {
 +        unsigned long physmem = 0;
@@ -517,12 +804,14 @@
 +                         physmem / 1024, (unsigned long)free_pages * getpagesize() / 1024,
 +                         ((unsigned long)free_pages + inact) * getpagesize() / 1024 );
 +    }
-+    if (!strncmp( path, "/sys/class/dmi/id/", 18 ))
++    if (!strncmp( path, "/sys/class/dmi/id/", 18 ) || !strncmp( path, "/sys/devices/virtual/dmi/id/", 28 ))
 +    {
++        /* /sys/class/dmi/id is a symlink to /sys/devices/virtual/dmi/id on Linux */
++        const char *file = path[5] == 'c' ? path + 18 : path + 28;
 +        for (i = 0; i < ARRAY_SIZE(dmi_files); i++)
 +        {
 +            int n;
-+            if (strcmp( path + 18, dmi_files[i].file )) continue;
++            if (strcmp( file, dmi_files[i].file )) continue;
 +            if (dmi_files[i].root_only && geteuid() != 0) { *mode = 0100400; return -13; }
 +            if ((n = kenv( KENV_GET, dmi_files[i].kenv, buf, (int)size - 1 )) <= 0) return -1;
 +            n = strlen( buf );
@@ -580,6 +869,45 @@
 +        *ret = 0;
 +        return 1;
 +    }
++    if (!sub)
++    {
++        /* Another process (PLAN 51): EAC stat()s its child's maps. */
++        pid_t opid;
++        const char *osub = proc_other_sub( path, &opid );
++        int alive;
++
++        if (osub)
++        {
++            int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, opid };
++            struct kinfo_proc kp;
++            size_t klen = sizeof(kp);
++
++            alive = sysctl( mib, 4, &kp, &klen, NULL, 0 ) == 0 && klen >= sizeof(kp);
++            if (!alive) { *ret = -2; return 1; }          /* ENOENT, like Linux */
++            if (!strcmp( osub, "exe" ))
++            {
++                if (nofollow) { fake_linux_stat( out, 0120777, 64 ); *ret = 0; return 1; }
++                n = pid_exe_path( opid, buf, sizeof(buf) ) > 0 ? stat( buf, &st ) : -1;
++                if (n == -1) *ret = -linux_errno( errno );
++                else { to_linux_stat( &st, out ); *ret = 0; }
++                return 1;
++            }
++            if (!strcmp( osub, "maps" ) || !*osub)
++            {
++                fake_linux_stat( out, !*osub ? 040555 : 0100444, 0 );
++                *ret = 0;
++                return 1;
++            }
++            if (!strcmp( osub, "comm" ) || !strcmp( osub, "status" ) || !strcmp( osub, "cmdline" ))
++                ;                                          /* faked below */
++            else if (linprocfs_path( opid, osub, buf, sizeof(buf) ))
++            {
++                if (stat( buf, &st ) == -1) *ret = -linux_errno( errno );
++                else { to_linux_stat( &st, out ); *ret = 0; }
++                return 1;
++            }
++        }
++    }
 +    n = linux_virtual_file( path, buf, sizeof(buf), &mode );
 +    if (n == -1) return 0;
 +    if (n == -2) { *ret = -2; return 1; }                 /* no such process */
@@ -608,12 +936,35 @@
 +    }
 +    if (!sub)
 +    {
++        pid_t opid;
++        const char *osub;
++
 +        if (strncmp( path, "/proc/", 6 )) return 0;
++        /* Another process (EAC's traced game child, PLAN 51): maps built
++         * like ours, exe opened through its path, anything else from
++         * linprocfs, which has Linux-format files for every process. */
++        if ((osub = proc_other_sub( path, &opid )))
++        {
++            if (!strcmp( osub, "maps" )) { *ret = linux_proc_maps_fd( opid, lflags ); return 1; }
++            if (!strcmp( osub, "exe" ) && pid_exe_path( opid, exe, sizeof(exe) ) > 0)
++            {
++                fd = open( exe, linux_oflags( lflags ) );
++                *ret = fd == -1 ? -linux_errno( errno ) : fd;
++                return 1;
++            }
++            if (linprocfs_path( opid, osub, exe, sizeof(exe) ))
++            {
++                fd = open( exe, linux_oflags( lflags ) );
++                *ret = fd == -1 ? -linux_errno( errno ) : fd;
++                TRACE_(seh)( "%s -> %s = %ld\n", debugstr_a( path ), exe, *ret );
++                return 1;
++            }
++        }
 +        WARN_(seh)( "Linux open of %s: not emulated\n", debugstr_a( path ) );
 +        *ret = -2;                                       /* ENOENT */
 +        return 1;
 +    }
-+    if (!strcmp( sub, "maps" )) { *ret = linux_proc_maps_fd( lflags ); return 1; }
++    if (!strcmp( sub, "maps" )) { *ret = linux_proc_maps_fd( getpid(), lflags ); return 1; }
 +    if (!strcmp( sub, "exe" ) && self_exe_path( exe, sizeof(exe) ) > 0)
 +    {
 +        fd = open( exe, linux_oflags( lflags ) );
@@ -625,6 +976,12 @@
 +    return 1;
 +}
 +
++/* The EAC stand-in's /proc/self/fd/N resolver (eac_fd_link, PLAN 84): names
++ * memfds ("/memfd:<name> (deleted)"), sockets and pipes as Linux does; one
++ * implementation for the module's calls before and after Wine starts. */
++static int (*eac_fd_link)( const char *path, char *buf, size_t size, long *ret );
++static void (*eac_note_shm_fn)( int fd, const char *name, void *addr, size_t len );
++
 +/* readlink() of /proc/self/exe and /proc/self/fd/N.  Same contract as above. */
 +static int linux_readlink_proc( const char *path, char *buf, size_t size, long *ret )
 +{
@@ -632,7 +989,27 @@
 +    char tmp[PATH_MAX];
 +    int fd, n = -1;
 +
-+    if (!sub) return 0;
++    if (!sub)
++    {
++        /* /proc/<pid>/exe of another process: EAC starts the game in a
++         * traced child (it re-execs Wine) and checks that child's exe link
++         * right after the exec event (PLAN 50).  ENOENT if it is gone. */
++        pid_t opid;
++        const char *osub = proc_other_sub( path, &opid );
++
++        if (!osub || strcmp( osub, "exe" )) return 0;
++        if ((n = pid_exe_path( opid, tmp, sizeof(tmp) )) < 0)
++        {
++            WARN_(seh)( "Linux readlink of %s: no such process\n", debugstr_a( path ) );
++            *ret = -2;
++            return 1;
++        }
++        if ((size_t)n > size) n = size;
++        memcpy( buf, tmp, n );
++        *ret = n;
++        return 1;
++    }
++    if (eac_fd_link && eac_fd_link( path, buf, size, ret )) return 1;
 +    if (!strcmp( sub, "exe" )) n = self_exe_path( tmp, sizeof(tmp) );
 +    else if ((fd = proc_self_fd( path )) != -1)
 +    {
@@ -855,6 +1232,16 @@
 +        else *ret = (a0 == 0) ? 0 : -1;                  /* else EPERM */
 +        return 1;
 +    }
++    case 61:  /* wait4: EAC polls its ptrace'd child with a raw wait4 after
++               * PTRACE_SYSCALL (PLAN 43).  Wait status and option bits
++               * differ from FreeBSD; libeac-netfix.so translates both. */
++    {
++        static long (*raw_wait4)( long, long, long, long );
++        if (!raw_wait4) raw_wait4 = dlsym( RTLD_DEFAULT, "eac_netfix_wait4_raw" );
++        if (!raw_wait4) return 0;                        /* stays "unimplemented" */
++        *ret = raw_wait4( a0, a1, a2, a3 );
++        return 1;
++    }
 +    case 157: /* prctl */
 +        switch (a0)
 +        {
@@ -1007,6 +1394,15 @@
 +        LNX_RET( fcntl( a0, fl, (fl == F_SETFL) ? linux_oflags( a2 ) : (int)a2 ) );
 +        break;
 +    case 77:  LNX_RET( ftruncate( a0, a1 ) ); break;
++    /* file name calls (PLAN 80: EAC's launcher unlinks /tmp/eac_wine_pid_<pid>
++     * after reading it; unlink was "unimplemented Linux syscall 87") */
++    case 82:  LNX_RET( rename( (const char *)a0, (const char *)a1 ) ); break;
++    case 83:  LNX_RET( mkdir( (const char *)a0, (mode_t)a1 ) ); break;
++    case 84:  LNX_RET( rmdir( (const char *)a0 ) ); break;
++    case 87:  LNX_RET( unlink( (const char *)a0 ) ); break;
++    case 263: /* unlinkat: Linux AT_REMOVEDIR 0x200 = FreeBSD AT_REMOVEDIR 0x800 */
++        LNX_RET( unlinkat( a0 == -100 ? AT_FDCWD : (int)a0, (const char *)a1, (a2 & 0x200) ? AT_REMOVEDIR : 0 ) );
++        break;
 +    case 89:  path = (const char *)a0;
 +        if (!linux_readlink_proc( path, (char *)a1, a2, &ret )) LNX_RET( readlink( path, (char *)a1, a2 ) );
 +        break;
@@ -1029,6 +1425,16 @@
 +        break;
 +    case 319: /* memfd_create: MFD_CLOEXEC 1 and MFD_ALLOW_SEALING 2 are the same */
 +        LNX_RET( memfd_create( (const char *)a0, a1 & 3 ) );
++        /* FreeBSD drops the name; the stand-in keeps it for readlink of
++         * /proc/self/fd/N and /proc/self/maps (PLAN 87: EAC's bootstrapper
++         * creates the in-game module's memfd this way, and Linux shows
++         * "/memfd:<name> (deleted)" for it) */
++        if (ret >= 0 && eac_note_shm_fn) eac_note_shm_fn( (int)ret, (const char *)a0, NULL, 0 );
++        break;
++    case 310: /* process_vm_readv(pid, local_iov, liovcnt, remote_iov, riovcnt, flags) */
++    case 311: /* process_vm_writev: same arguments */
++        ret = linux_process_vm( nr == 311, (pid_t)a0, (const struct iovec *)a1, a2,
++                                (const struct iovec *)a3, a4 );
 +        break;
 +    default:
 +        if (linux_syscall_more( nr, a0, a1, a2, a3, &ret, &path )) break;
@@ -1051,7 +1457,52 @@
  /**********************************************************************
   *		sigsys_handler
   *
-@@ -2861,8 +3873,38 @@ static void sigsys_handler( int signal, siginfo_t *sig
+  * Handler for SIGSYS, signals that a non-existent system call was invoked.
+  * On Mac, this is only called on macOS 14 Sonoma and later.
+  */
++#ifdef __FreeBSD__
++/* The EAC libc stand-in's SIGSYS handler for threads Wine did not create
++ * (set in eac_libc_load, below). */
++static void (*eac_foreign_sigsys)( int, siginfo_t *, void * );
++#endif
++
+ static void sigsys_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+ {
+     extern const void *__wine_syscall_dispatcher_prolog_end_ptr;
+-    ucontext_t *ucontext = init_handler( sigcontext );
++    ucontext_t *ucontext;
+ 
++#ifdef __FreeBSD__
++    {
++        /* Threads Wine did not create have no TEB (GSBASE 0): EAC's Linux
++         * module starts its own pthreads in the game process before Wine
++         * runs there (PLAN 70).  init_handler()/get_syscall_frame() would
++         * read the TEB through a NULL GSBASE and crash (si_addr 0x340, then
++         * again in segv_handler).  The stand-in handles those threads'
++         * syscalls (Linux ones from the module, FreeBSD ones from
++         * libraries), as it did before Wine started. */
++        void *gs = NULL;
++        amd64_get_gsbase( &gs );
++        if (!gs)
++        {
++            if (eac_foreign_sigsys && siginfo->si_code == WINESUD_SI_CODE)
++                eac_foreign_sigsys( signal, siginfo, sigcontext );
++            else if (siginfo->si_code == WINESUD_SI_CODE)
++            {
++                /* nobody to emulate for this thread: let it make FreeBSD syscalls */
++                ioctl( winesud_fd, WINESUD_IOC_OFF );
++                RIP_sig( (ucontext_t *)sigcontext ) -= 2;
++            }
++            return;
++        }
++    }
++#endif
++    ucontext = init_handler( sigcontext );
++
+ #ifdef __linux__
+     if (!syscall_dispatch_enabled)
+     {
+@@ -2897,6 +4295,32 @@ static void sigsys_handler( int signal, siginfo_t *sig
          RIP_sig(ucontext) -= 2;
          return;
      }
@@ -1083,14 +1534,8 @@
 +    }
  #endif
  
-+    /* +0xb is undone by "subq $0xb,0x70(%rcx)" after the dispatcher's
-+     * prolog_end, so the thread resumes right after `syscall`, both in
-+     * ntdll's stubs and in code that inlines its own syscall.  Same on
-+     * FreeBSD (winesud also reports rip after the instruction). */
-     frame->rip = RIP_sig(ucontext) + 0xb;
-     frame->rcx = RIP_sig(ucontext);
-     frame->eflags = EFL_sig(ucontext);
-@@ -2900,6 +3942,16 @@ void ldt_set_entry( WORD sel, LDT_ENTRY entry )
+     handle_syscall_opcode( ucontext );
+@@ -2924,6 +4348,16 @@ void ldt_set_entry( WORD sel, LDT_ENTRY entry )
      if ((ret = modify_ldt( &ldt_info ))) ERR( "modify_ldt failed %d\n", ret );
  #elif defined(__APPLE__)
      if (i386_set_ldt(sel >> 3, (union ldt_entry *)&entry, 1) < 0) perror("i386_set_ldt");
@@ -1107,7 +1552,7 @@
  #else
      fprintf( stderr, "No LDT support on this platform\n" );
      exit(1);
-@@ -3021,6 +4073,141 @@ static int libc_addr_cb( struct dl_phdr_info *info, si
+@@ -3045,6 +4479,255 @@ static int libc_addr_cb( struct dl_phdr_info *info, si
  }
  #endif
  
@@ -1188,6 +1633,100 @@
 +    return 0;
 +}
 +
++/* Diagnostics (PLAN 75): which functions EAC's module has patched.  A hook
++ * is a jmp (e9 rel32 / ff 25 / 48 b8 .. ff e0) written over a function's
++ * first bytes.  Logged once when Wine starts in the game and again when
++ * eossdk-win64-shipping.dll is mapped (virtual.c). */
++static void *eac_standin_handle;
++/* The stand-in's glibc-style .dynamic rewrite for Wine's objects (PLAN 77):
++ * EAC's Linux module looks up symbols in Wine's unix libraries itself and
++ * expects absolute .dynamic pointers, as glibc leaves them. */
++static void (*eac_fix_dynamic_all)(void);
++void eac_after_dlopen(void)
++{
++    if (eac_fix_dynamic_all) eac_fix_dynamic_all();
++}
++static void eac_dump_one( const char *what, const unsigned char *p )
++{
++    if (!p) { TRACE_(seh)( "eac hooks: %-28s (not found)\n", what ); return; }
++    TRACE_(seh)( "eac hooks: %-28s %p: %02x %02x %02x %02x %02x %02x %02x %02x%s\n", what, p,
++                 p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
++                 (p[0] == 0xe9 || (p[0] == 0xff && p[1] == 0x25) || (p[0] == 0x48 && p[1] == 0xb8) ||
++                  (p[0] == 0x90 && p[1] == 0xe9)) ? "  <- patched (jmp)" : "" );
++}
++/* Every patched byte range in the executable segments of every loaded file
++ * (PLAN 76): x86-64 PIC code carries no relocations, so any difference
++ * between memory and the file is a patch (EAC's hooks).  Reported with the
++ * nearest symbol.  Diagnostics only (+seh). */
++static int eac_scan_cb( struct dl_phdr_info *info, size_t size, void *arg )
++{
++    static unsigned char buf[65536];
++    int fd, i, shown = 0;
++
++    if (!info->dlpi_name || info->dlpi_name[0] != '/') return 0;
++    if ((fd = open( info->dlpi_name, O_RDONLY | O_CLOEXEC )) == -1) return 0;
++    for (i = 0; i < info->dlpi_phnum; i++)
++    {
++        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
++        size_t done;
++        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
++        for (done = 0; done < ph->p_filesz; )
++        {
++            size_t n = min( sizeof(buf), ph->p_filesz - done ), k;
++            const unsigned char *mem = (const unsigned char *)(info->dlpi_addr + ph->p_vaddr + done);
++            if (pread( fd, buf, n, ph->p_offset + done ) != (ssize_t)n) break;
++            for (k = 0; k < n; k++)
++            {
++                size_t end;
++                Dl_info di;
++                if (mem[k] == buf[k]) continue;
++                for (end = k; end < n && end < k + 32 && mem[end] != buf[end]; end++) ;
++                if (shown++ < 16)
++                {
++                    memset( &di, 0, sizeof(di) );
++                    dladdr( mem + k, &di );
++                    TRACE_(seh)( "eac patch: %s+%#lx (%s+%#lx) %zu bytes now %02x %02x %02x %02x %02x %02x\n",
++                                 info->dlpi_name, (unsigned long)(ph->p_vaddr + done + k),
++                                 di.dli_sname ? di.dli_sname : "?",
++                                 di.dli_saddr ? (unsigned long)(mem + k - (const unsigned char *)di.dli_saddr) : 0UL,
++                                 end - k, mem[k], mem[k + 1], mem[k + 2], mem[k + 3], mem[k + 4], mem[k + 5] );
++                }
++                k = end;
++            }
++            done += n;
++        }
++    }
++    if (shown > 16) TRACE_(seh)( "eac patch: %s: %d patched ranges in all\n", info->dlpi_name, shown );
++    close( fd );
++    return 0;
++}
++
++void eac_dump_hooks( const char *when )
++{
++    static const char * const standin_syms[] = { "mmap", "mmap64", "pread", "mprotect", "munmap", "dlopen", "dlsym",
++                                                 "dl_iterate_phdr", "dladdr", "open", "fopen", "pthread_create" };
++    static const char * const libc_syms[] = { "mmap", "mprotect", "munmap", "dlopen", "dlsym", "pread" };
++    unsigned int i;
++    char name[64];
++
++    if (!TRACE_ON(seh)) return;                      /* diagnostics only */
++    TRACE_(seh)( "eac hooks: --- %s ---\n", when );
++    for (i = 0; eac_standin_handle && i < ARRAY_SIZE(standin_syms); i++)
++    {
++        snprintf( name, sizeof(name), "stand-in %s@GLIBC_2.2.5", standin_syms[i] );
++        eac_dump_one( name, dlvsym( eac_standin_handle, standin_syms[i], "GLIBC_2.2.5" ) );
++    }
++    for (i = 0; i < ARRAY_SIZE(libc_syms); i++)
++    {
++        snprintf( name, sizeof(name), "FreeBSD %s", libc_syms[i] );
++        eac_dump_one( name, dlsym( RTLD_DEFAULT, libc_syms[i] ) );
++    }
++    eac_dump_one( "rtld r_debug_state", dlvsym( RTLD_DEFAULT, "r_debug_state", "FBSD_1.0" ) );
++    TRACE_(seh)( "eac patch: scanning code of all loaded files (%s)\n", when );
++    dl_iterate_phdr( eac_scan_cb, NULL );
++    TRACE_(seh)( "eac patch: scan done\n" );
++}
++
 +static void eac_libc_load(void)
 +{
 +    static const struct { void (*loading)(int); void (*add_range)(uintptr_t, uintptr_t); }
@@ -1218,6 +1757,26 @@
 +        TRACE_(seh)( "loaded EAC libc stand-in %s\n", path );
 +        if ((set_hooks = (void (*)(const void *))dlsym( handle, "eac_set_hooks" ))) set_hooks( &hooks );
 +        else WARN_(seh)( "EAC libc stand-in has no eac_set_hooks\n" );
++        if (!(eac_foreign_sigsys = (void (*)( int, siginfo_t *, void * ))dlsym( handle, "eac_child_sigsys" )))
++            WARN_(seh)( "EAC libc stand-in has no eac_child_sigsys\n" );
++        eac_fd_link = (int (*)( const char *, char *, size_t, long * ))dlsym( handle, "eac_fd_link" );
++        eac_proc_maps_fd = (long (*)( int, long ))dlsym( handle, "eac_proc_maps_fd" );
++        {
++            /* PE file mappings through the stand-in's mmap, where EAC hooks it (PLAN 74) */
++            void *m = dlvsym( handle, "mmap", "GLIBC_2.2.5" );
++            if (m) virtual_set_eac_mmap( m );
++            eac_note_shm_fn = (void (*)( int, const char *, void *, size_t ))dlsym( handle, "eac_note_shm" );
++            virtual_set_eac_note_shm( (void *)eac_note_shm_fn );
++            virtual_set_eac_pread( dlvsym( handle, "pread", "GLIBC_2.2.5" ), dlvsym( handle, "mprotect", "GLIBC_2.2.5" ) );
++            TRACE_(seh)( "PE file mappings via the stand-in's mmap@GLIBC_2.2.5 %p\n", m );
++            eac_standin_handle = handle;
++            if ((eac_fix_dynamic_all = (void (*)(void))dlsym( handle, "eac_fix_dynamic_all" )))
++            {
++                eac_fix_dynamic_all();   /* ntdll.so, win32u.so, the loader, ... */
++                TRACE_(seh)( "glibc-style .dynamic set for Wine's objects\n" );
++            }
++            eac_dump_hooks( "at Wine start" );
++        }
 +    }
 +}
 +
@@ -1249,7 +1808,7 @@
  /**********************************************************************
   *		signal_init_process
   */
-@@ -3050,6 +4237,8 @@ void signal_init_process(void)
+@@ -3074,6 +4757,8 @@ void signal_init_process(void)
          fs32_sel = alloc_fs_sel( -1, wow_teb );
  #elif defined(__APPLE__)
          cs32_sel = ldt_alloc_entry( ldt_make_cs32_entry() );
@@ -1258,16 +1817,33 @@
  #endif
      }
  
-@@ -3074,7 +4263,7 @@ void signal_init_process(void)
+@@ -3098,10 +4783,24 @@ void signal_init_process(void)
      if (sigaction( SIGSEGV, &sig_act, NULL ) == -1) goto error;
      if (sigaction( SIGILL, &sig_act, NULL ) == -1) goto error;
      if (sigaction( SIGBUS, &sig_act, NULL ) == -1) goto error;
 -#if defined(__APPLE__) || defined(__linux__)
 +#if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
      sig_act.sa_sigaction = sigsys_handler;
++#ifdef __FreeBSD__
++    /* Straight to the kernel, not through libthr's sigaction(): libthr
++     * installs every handler with all signals masked.  A raw NT syscall made
++     * with the trap flag set (EAC's anti-debug probe) gets winesud's SIGSYS
++     * frame, then amd64_syscall() posts TRAP_TRACE for the same syscall;
++     * with SIGTRAP masked by that frame, trapsignal() + kern.forcesigexit
++     * reset SIGTRAP to SIG_DFL and kill the process.  With Wine's own mask
++     * (server_block_set, no SIGTRAP) the trap is delivered on top of the
++     * SIGSYS frame and trap_handler ignores it (rip at sigcode).  Safe
++     * without libthr's wrapper: SIGSYS from winesud is synchronous, raised by
++     * a syscall instruction in Windows code, never inside libthr. */
++    if (syscall( SYS_sigaction, SIGSYS, &sig_act, NULL ) == -1) goto error;
++#else
      if (sigaction( SIGSYS, &sig_act, NULL ) == -1) goto error;
  #endif
-@@ -3095,6 +4284,8 @@ void signal_init_process(void)
++#endif
+ 
+ #ifdef __linux__
+     if (syscall_dispatch_enabled)
+@@ -3119,6 +4818,8 @@ void signal_init_process(void)
              syscall_dispatch_enabled = FALSE;
          }
      }
@@ -1276,7 +1852,7 @@
  #endif
  
      emulate_cpuid();
-@@ -3107,7 +4298,11 @@ void set_thread_teb( TEB *teb )
+@@ -3131,7 +4832,11 @@ void set_thread_teb( TEB *teb )
  
  void set_thread_teb( TEB *teb )
  {
@@ -1288,7 +1864,7 @@
  }
  
  /***********************************************************************
-@@ -3136,6 +4331,8 @@ __attribute__((used)) void init_syscall_frame( LPTHREA
+@@ -3160,6 +4865,8 @@ __attribute__((used)) void init_syscall_frame( LPTHREA
          WARN_(seh)( "could not enable syscall user dispatch\n" );
  #elif defined (__FreeBSD__) || defined (__FreeBSD_kernel__)
      amd64_set_gsbase( teb );
@@ -1297,7 +1873,41 @@
  #elif defined(__NetBSD__)
      sysarch( X86_64_SET_GSBASE, &teb );
  #elif defined (__APPLE__)
-@@ -3362,6 +4559,29 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+@@ -3235,6 +4942,33 @@ __attribute__((used)) void init_syscall_frame( LPTHREA
+         frame->rip = (ULONG64)callback;
+     }
+ 
++#ifdef __FreeBSD__
++    {
++        /* A Windows thread runs with no signals blocked.  Under Easy
++         * Anti-Cheat the game process is exec'd by EAC's forked child and
++         * inherits that child's mask, which on FreeBSD has every signal
++         * blocked.  A blocked SIGSEGV/SIGTRAP/SIGBUS is not delivered: the
++         * kernel kills the process instead (kern.forcesigexit), so the
++         * first exception the game raises on purpose ends it.  Start every
++         * thread with an empty mask, as on a normal launch. */
++        sigset_t cur, unexpected;
++        unsigned int i, n = 0;
++
++        pthread_sigmask( SIG_SETMASK, NULL, &cur );
++        unexpected = cur;
++        for (i = 1; i < _SIG_MAXSIG; i++)
++            if (sigismember( &server_block_set, i )) sigdelset( &unexpected, i );
++        for (i = 1; i < _SIG_MAXSIG; i++) if (sigismember( &unexpected, i )) n++;
++        if (n)
++        {
++            sigset_t empty;
++            WARN_(seh)( "thread %04x started with %u extra signals blocked (SIGSEGV %d, SIGTRAP %d); unblocking\n",
++                        (int)GetCurrentThreadId(), n, sigismember( &cur, SIGSEGV ), sigismember( &cur, SIGTRAP ) );
++            sigemptyset( &empty );
++            pthread_sigmask( SIG_SETMASK, &empty, NULL );
++        }
++    }
++#endif
+     pthread_sigmask( SIG_UNBLOCK, &server_block_set, NULL );
+ }
+ 
+@@ -3387,6 +5121,29 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                     "syscall\n\t"
                     "leaq -0x98(%rbp),%rcx\n"
                     "2:\n\t"
@@ -1327,7 +1937,7 @@
  #elif defined __APPLE__
                     "movq 0x320(%r13),%rdi\n\t"     /* amd64_thread_data()->pthread_teb */
                     "xorl %esi,%esi\n\t"
-@@ -3415,6 +4635,16 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+@@ -3441,6 +5198,16 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                     "jz 1f\n\t"
                     "movw %dx,%fs\n"
                     "1:\n\t"
@@ -1344,7 +1954,7 @@
  #elif defined __APPLE__
                     "movq %rax,%r8\n\t"
                     "movq %rcx,%rdx\n\t"
-@@ -3652,6 +4882,28 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
+@@ -3678,6 +5445,28 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                     "mov $158,%eax\n\t"             /* SYS_arch_prctl */
                     "syscall\n\t"
                     "2:\n\t"
@@ -1373,7 +1983,7 @@
  #elif defined __APPLE__
                     "movq 0x320(%r13),%rdi\n\t"     /* amd64_thread_data()->pthread_teb */
                     "xorl %esi,%esi\n\t"
-@@ -3684,6 +4936,16 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
+@@ -3710,6 +5499,16 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                     "testw %dx,%dx\n\t"
                     "jz 1f\n\t"
                     "movw %dx,%fs\n"

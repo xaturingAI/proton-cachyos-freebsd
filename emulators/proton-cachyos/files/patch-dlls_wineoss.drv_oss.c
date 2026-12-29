@@ -1,4 +1,4 @@
---- dlls/wineoss.drv/oss.c.orig	2026-10-20 11:07:14 UTC
+--- dlls/wineoss.drv/oss.c.orig	2026-12-13 22:41:15 UTC
 +++ dlls/wineoss.drv/oss.c
 @@ -156,17 +156,6 @@ static NTSTATUS oss_test_connect(void *args)
  

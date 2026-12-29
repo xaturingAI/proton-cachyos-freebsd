@@ -235,18 +235,30 @@ main(void)
 		CHECK(res == (uint64_t)pid && got_sigsys == 0, "other thread unaffected");
 	}
 
-	/* 6. fork: the child is not registered; it can exec normally. */
+	/*
+	 * 6. fork: the child's thread inherits the settings (EAC's forked
+	 * child makes raw Linux syscalls, PLAN.md 45): with BLOCK its raw
+	 * syscall gets SIGSYS; with ALLOW it runs; exec still works.
+	 */
 	{
-		pid_t c = fork();
+		pid_t c;
 		int st = 0;
+		selector = WINESUD_SELECTOR_BLOCK;
+		c = fork();				/* libc: allowed range */
 		if (c == 0) {
+			got_sigsys = 0;
+			if (raw_syscall(SYS_getpid) != 0x1234 || got_sigsys != 1)
+				_exit(2);		/* not blocked in the child */
+			selector = WINESUD_SELECTOR_ALLOW;
 			if (raw_syscall(SYS_getpid) != (uint64_t)getpid())
-				_exit(2);
+				_exit(4);
 			execl("/usr/bin/true", "true", (char *)NULL);
 			_exit(3);
 		}
+		selector = WINESUD_SELECTOR_ALLOW;
 		waitpid(c, &st, 0);
-		CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "fork child + exec fine");
+		CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0,
+		    "fork child inherits blocking, exec fine");
 	}
 
 	/* 7. Cost: 1M libc getpid() calls with dispatch on (selector BLOCK). */

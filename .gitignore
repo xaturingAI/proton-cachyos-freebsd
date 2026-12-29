@@ -16,3 +16,5 @@
 .depend*
 *.kld
 kmod/*/tests/*_test
+__pycache__/
+*.pyc

@@ -1,7 +1,4 @@
-Make Wine's bundled ntsync header build on FreeBSD, so the in-kernel
-sync path is compiled in and used when /dev/ntsync (kmod/ntsync) exists.
-
---- server/ntsync_tmp.h.orig	2026-10-20 11:07:14 UTC
+--- server/ntsync_tmp.h.orig	2026-12-13 22:41:15 UTC
 +++ server/ntsync_tmp.h
 @@ -8,7 +8,16 @@
  #ifndef __LINUX_NTSYNC_H

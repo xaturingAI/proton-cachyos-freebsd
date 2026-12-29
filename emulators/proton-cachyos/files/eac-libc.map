@@ -1,0 +1,38 @@
+/* eac-libc.c exports, only under glibc's version: EAC finds them by name
+ * in the ELF symbol table (versions do not matter to it), while FreeBSD
+ * code asks for dlopen@FBSD_1.0 and so never binds to these.  That makes
+ * it safe to LD_PRELOAD into EAC's re-exec'd game child (PLAN 52). */
+GLIBC_2.2.5 {
+    global: dlopen; dlsym; dlerror; dlclose;
+            __libc_dlopen_mode; __libc_dlsym; __libc_dlclose;
+            eac_set_hooks; eac_child_sigsys; eac_fix_dynamic_all; eac_fd_link; eac_proc_maps_fd; eac_note_shm; eac_memfd_env;
+            /* hidden-version (.symver x, name@GLIBC_2.2.5) replacements of
+             * libc6-shim stubs: listed so local: * does not drop them */
+            mmap; mmap64; pread; pread64; mprotect; munmap; __strtof_l; __strcoll_l; __towlower_l; __iswctype_l;
+            __nl_langinfo_l; bindtextdomain; dgettext;
+            __strtod_l; __towupper_l; __wcscoll_l; __wcsxfrm_l; bind_textdomain_codeset;
+            sched_get_priority_max; sched_get_priority_min;
+            pthread_setschedparam; pthread_attr_setschedpolicy;
+            open; fopen; fopen64; readlink; realpath; syscall; getaddrinfo; freeaddrinfo; getnameinfo;
+            connect; bind; listen; accept; shutdown; getsockname; getpeername;
+            send; recv; sendto; recvfrom; sendmsg; recvmsg; socketpair;
+            read; write; writev; socket; poll; select; pthread_create;
+            dl_iterate_phdr; dladdr;
+            /* PLAN 137: shim answered FreeBSD / aborted / FreeBSD errno */
+            close; ftruncate; lseek64; opendir; fdopen; popen; uname; signal; ioctl;
+    local: *;
+};
+
+/* glibc symbols the module calls that libc6-shim only stubs.  Those set
+ * with .symver in eac-libc.c (hidden versions) only need their node here. */
+GLIBC_2.3 { global: realpath; } GLIBC_2.2.5;
+GLIBC_2.3.2 { global: epoll_wait; epoll_create; epoll_ctl; } GLIBC_2.3;
+GLIBC_2.10 { global: accept4; } GLIBC_2.3.2;
+GLIBC_2.4 { global: readlinkat; } GLIBC_2.3.2;
+GLIBC_2.16 { } GLIBC_2.4;
+GLIBC_2.27 {
+    global: memfd_create;
+} GLIBC_2.16;
+GLIBC_2.28 { } GLIBC_2.27;
+GLIBC_2.33 { } GLIBC_2.28;
+GLIBC_2.34 { } GLIBC_2.33;
